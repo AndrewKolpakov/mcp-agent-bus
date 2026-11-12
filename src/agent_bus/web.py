@@ -14,6 +14,7 @@ import re
 import secrets
 import sys
 import threading
+import urllib.parse
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -77,8 +78,94 @@ def answer_options(body: str) -> list[str]:
 
 
 TITLE_MAX = 120
+SEARCH_MIN = 2
+SEARCH_MAX = 200
+SEARCH_LIMIT = 100
+SNIPPET_WIDTH = 160
 NO_INCOMING_HINT = "Ответ уйдёт новым сообщением: в этой ветке нет входящих."
 RESULT_HINT = "Ответ уйдёт новым сообщением: на результат ответить нельзя."
+
+
+def thread_title(messages: list[MessageEvent]) -> str:
+    """The thread list's title: the first line of the opening message."""
+    return messages[0].body.strip().split("\n", 1)[0].strip()[:TITLE_MAX]
+
+
+def _find_folded(text: str, needle: str) -> tuple[int, int] | None:
+    """Where the casefolded `needle` first occurs in `text`, in `text`'s own offsets.
+
+    casefold can change a string's length ("ß" becomes "ss"), so the text is folded
+    one character at a time and every folded position is mapped back to its source
+    character; a match that starts or ends inside one character's folding widens to
+    that whole character.
+    """
+    folded: list[str] = []
+    origin: list[int] = []
+    for i, ch in enumerate(text):
+        piece = ch.casefold()
+        folded.append(piece)
+        origin.extend([i] * len(piece))
+    at = "".join(folded).find(needle)
+    if at < 0:
+        return None
+    return origin[at], origin[at + len(needle) - 1] + 1
+
+
+def snippet(body: str, query: str, width: int = SNIPPET_WIDTH) -> tuple[str, str, str]:
+    """`(before, hit, after)`: about `width` characters of `body` around the first match.
+
+    Plain text with whitespace runs collapsed; a cut edge gets an ellipsis. With no
+    match in the body, the hit is empty and the text is the body's start.
+    """
+    span = _find_folded(body, query.casefold())
+    start, end = span if span is not None else (0, 0)
+    context = max(0, (width - (end - start)) // 2)
+    lo = max(0, start - context)
+    hi = min(len(body), end + context if span is not None else width)
+
+    def flat(text: str) -> str:
+        return re.sub(r"\s+", " ", text)
+
+    before = ("\u2026" if lo > 0 else "") + flat(body[lo:start])
+    after = flat(body[end:hi]) + ("\u2026" if hi < len(body) else "")
+    return before, flat(body[start:end]), after
+
+
+def search_messages(
+    threads: dict[str, list[MessageEvent]], query: str, limit: int = SEARCH_LIMIT
+) -> tuple[list[dict[str, Any]], bool]:
+    """Messages of `threads` matching the query, newest first, and whether more exist.
+
+    A match is a case-insensitive substring of the body, sender, recipient, kind, id
+    or an attachment name. The query is only ever a literal needle: nothing here
+    builds a pattern from it, and the cost is linear in the text searched.
+    """
+    needle = query.casefold()
+    found: list[tuple[MessageEvent, str]] = []
+    for messages in threads.values():
+        title = thread_title(messages)
+        for m in messages:
+            fields = [m.body, m.sender, m.to, m.kind, m.id, *(a.name for a in m.attachments or ())]
+            if any(needle in f.casefold() for f in fields):
+                found.append((m, title))
+    found.sort(key=lambda pair: (pair[0].ts, pair[0].id), reverse=True)
+    rows = []
+    for m, title in found[:limit]:
+        before, hit, after = snippet(m.body, query)
+        rows.append(
+            {
+                "id": m.id,
+                "thread": m.thread,
+                "title": title,
+                "from": m.sender,
+                "to": m.to,
+                "kind": m.kind,
+                "time": m.ts.isoformat(),
+                "snippet": before + hit + after,
+                "parts": [before, hit, after],
+            }
+        )
+    return rows, len(found) > limit
 
 
 def thread_counterpart(messages: list[MessageEvent], me: str) -> str:
@@ -227,6 +314,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._guarded(self._inbox)
         elif path == "/api/threads":
             self._guarded(self._threads)
+        elif path == "/api/search":
+            self._search()
         elif (match := ATTACHMENT_PATH.fullmatch(path)) is not None:
             self._attachment(match.group(1), int(match.group(2)))
         else:
@@ -272,6 +361,40 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             except Exception as exc:
                 raise _SyncError(type(exc).__name__) from None
 
+    def _same_site(self) -> bool:
+        """False when the browser says the request comes from another site."""
+        return self.headers.get("Sec-Fetch-Site", "same-origin") in ("same-origin", "none")
+
+    def _search(self) -> None:
+        """`GET /api/search?q=`: messages of my threads that contain the query.
+
+        Read-only JSON, so like an attachment it is refused when the browser says
+        the request is cross-site.
+        """
+        if not self._same_site():
+            self._json(403, {"error": "cross-site request"})
+            return
+        params = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        query = (params.get("q") or [""])[0].strip()
+        if len(query) < SEARCH_MIN:
+            self._json(400, {"error": f"query must be at least {SEARCH_MIN} characters"})
+            return
+        if len(query) > SEARCH_MAX:
+            self._json(400, {"error": f"query must be at most {SEARCH_MAX} characters"})
+            return
+        try:
+            with self.server.lock:
+                self._sync()
+                _, threads = self._my_threads()
+                matches, truncated = search_messages(threads, query)
+        except _SyncError as exc:
+            self._json(503, {"error": exc.name})
+            return
+        except HubUnavailableError:
+            self._json(503, {"error": "hub unavailable"})
+            return
+        self._json(200, {"query": query, "matches": matches, "truncated": truncated})
+
     def _attachment(self, msg_id: str, index: int) -> None:
         """One attachment of a message to or from me, rendered for a browser tab.
 
@@ -281,7 +404,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         A page of another site can link here but never read the answer, and one
         that is not this page's own is refused when the browser says so.
         """
-        if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+        if not self._same_site():
             self._json(403, {"error": "cross-site request"})
             return
         try:
@@ -331,7 +454,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         state, threads = self._my_threads()
         rows = []
         for thread, messages in threads.items():
-            title = messages[0].body.strip().split("\n", 1)[0].strip()[:TITLE_MAX]
+            title = thread_title(messages)
             rows.append(
                 {
                     "thread": thread,
@@ -641,6 +764,15 @@ button { font: inherit; padding: .3rem .8rem; cursor: pointer; }
 .mic.recording { background: #d32f2f; border-color: #d32f2f; color: #fff; }
 .voice-lang { font-size: .75rem; padding: .3rem .4rem; }
 .voice-note { font-size: .75rem; color: #666; }
+.listhead { position: sticky; top: 0; z-index: 1; background: #f6f6f4; }
+.search { width: 100%; box-sizing: border-box; font: inherit; font-size: 16px;
+  padding: .3rem .5rem; margin: .1rem 0 .3rem; border: 1px solid #c8c8c2; border-radius: 6px; }
+.hit { border-bottom: 1px solid #e3e3df; padding: .4rem .6rem; cursor: pointer; min-width: 0; }
+.hit:hover { background: #ececE8; }
+.hit .snippet { white-space: pre-wrap; word-break: break-word; }
+mark { background: #ffe58a; color: inherit; border-radius: 2px; }
+.msg.flash .bubble { animation: flash 1.8s ease-out; }
+@keyframes flash { 0%, 60% { background: #ffe58a; } }
 """
 
 APP_JS = """\
@@ -1039,6 +1171,7 @@ APP_JS = """\
 
   const message = (m) => {
     const node = el('div', { class: 'msg' + (m.mine ? ' mine' : '') });
+    node.dataset.msgId = m.id;
     const bubble = el('div', { class: 'bubble' }, el('div', { class: 'body' }, m.body));
     if (m.attachments.length) {
       // Each name opens the file rendered in its own tab, chosen by its position.
@@ -1315,6 +1448,84 @@ APP_JS = """\
     for (const t of rows) threadsBox.append(threadRow(t));
   };
 
+  // Search replaces the thread list while the box holds a query of at least two
+  // characters; a response that is not for the latest query is dropped.
+  const SEARCH_MIN = 2;
+  let searchTimer = null;
+  let searchSeq = 0;
+
+  const marked = (parts) => {
+    const node = el('div', { class: 'snippet' }, parts[0]);
+    if (parts[1]) node.append(el('mark', {}, parts[1]));
+    node.append(parts[2]);
+    return node;
+  };
+
+  const flashMessage = (id) => {
+    for (const node of msgsBox.children) {
+      if (node.dataset.msgId !== id) continue;
+      node.scrollIntoView({ block: 'center' });
+      node.classList.add('flash');
+      setTimeout(() => node.classList.remove('flash'), 1800);
+      return;
+    }
+  };
+
+  const openHit = async (hit) => {
+    await openThread(hit.thread);
+    if (state.selected === hit.thread) flashMessage(hit.id);
+  };
+
+  const hitRow = (hit) => {
+    const node = el('div', { class: 'hit' });
+    node.append(el('div', { class: 'title' }, hit.title || '(без текста)'));
+    const meta = el('div', { class: 'meta' },
+      hit.from + ' → ' + hit.to + ' · ' + shortTime(hit.time));
+    if (hit.kind !== 'text') meta.append(' · ', el('span', { class: 'kind' }, hit.kind));
+    node.append(meta, marked(hit.parts));
+    node.addEventListener('click', () => openHit(hit));
+    return node;
+  };
+
+  const showSearch = (active) => {
+    filterBar.style.display = active ? 'none' : '';
+    threadsBox.style.display = active ? 'none' : '';
+    searchBox.style.display = active ? '' : 'none';
+  };
+
+  const runSearch = async () => {
+    const query = searchInput.value.trim();
+    const seq = ++searchSeq;
+    if (!query) { showSearch(false); return; }
+    showSearch(true);
+    if (query.length < SEARCH_MIN) {
+      searchBox.replaceChildren(el('div', { class: 'meta' }, 'Введите минимум 2 символа.'));
+      return;
+    }
+    let result;
+    try {
+      result = await call('/api/search?q=' + encodeURIComponent(query));
+    } catch (e) {
+      if (seq !== searchSeq) return;
+      searchBox.replaceChildren(el('div', { class: 'error' }, String(e.message || e)));
+      return;
+    }
+    if (seq !== searchSeq) return;
+    searchBox.replaceChildren();
+    if (!result.matches.length) searchBox.append(el('div', { class: 'meta' }, 'ничего не найдено'));
+    for (const hit of result.matches) searchBox.append(hitRow(hit));
+    if (result.truncated) {
+      searchBox.append(el('div', { class: 'meta' },
+        'Показаны первые ' + result.matches.length + ' совпадений, уточните запрос.'));
+    }
+  };
+
+  const clearSearch = () => {
+    searchInput.value = '';
+    clearTimeout(searchTimer);
+    runSearch();
+  };
+
   // An explicit action: bring every part up to date, the reply area included.
   const render = () => {
     updateChrome();
@@ -1358,7 +1569,21 @@ APP_JS = """\
     filterBar.append(button);
   }
   const threadsBox = el('div', { id: 'threads' });
-  const listPane = el('div', { class: 'list' }, filterBar, threadsBox, composeCard);
+  const searchInput = el('input', {
+    type: 'search', class: 'search', id: 'search', placeholder: 'Поиск по сообщениям',
+    maxLength: 200, autocomplete: 'off',
+  });
+  const searchBox = el('div', { id: 'results' });
+  searchBox.style.display = 'none';
+  searchInput.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(runSearch, 250);
+  });
+  searchInput.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') { ev.preventDefault(); clearSearch(); }
+  });
+  const listPane = el('div', { class: 'list' },
+    el('div', { class: 'listhead' }, searchInput, filterBar), searchBox, threadsBox, composeCard);
 
   const detailEmpty = el('div', { class: 'detail-empty' }, 'Выберите ветку слева.');
   const headTitle = el('div', { class: 'detail-title' }, '');

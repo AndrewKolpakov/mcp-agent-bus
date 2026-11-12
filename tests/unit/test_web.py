@@ -9,7 +9,9 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -18,6 +20,7 @@ import pytest
 
 from agent_bus import config, viewer, web
 from agent_bus.bus import Bus
+from agent_bus.models import MessageEvent
 from agent_bus.remote import HubStore
 from agent_bus.store import Store
 from agent_bus.web import READ_SHOWN, WebServer, make_server
@@ -2783,3 +2786,212 @@ def test_app_js_links_each_attachment_to_its_own_tab(client: Client) -> None:
     assert "'/attachment/' + encodeURIComponent(m.id) + '/' + i" in message
     assert "el('a', { href, target: '_blank', rel: 'noopener' }, name)" in message
     assert "m.attachments.join(" not in message
+
+
+# -- message search ---------------------------------------------------------
+
+
+def search(client: Client, query: str, **kw: Any) -> tuple[int, Any]:
+    status, _, data = client.request("GET", "/api/search?q=" + urllib.parse.quote(query), **kw)
+    return status, json.loads(data)
+
+
+def make_message(body: str, *, n: int = 0, **kw: Any) -> MessageEvent:
+    fields: dict[str, Any] = {"from": "owner", "to": "personal", "thread": "T1", "body": body}
+    fields.update(kw)
+    return MessageEvent.model_validate(
+        {"ts": datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=n), **fields}
+    )
+
+
+def test_search_matches_cyrillic_case_insensitively(client: Client, personal: Bus) -> None:
+    sent = personal.send("owner", "Привет, ПОДТВЕРДИТЕ деплой")
+    status, found = search(client, "подтвердите")
+    assert status == 200
+    assert [m["id"] for m in found["matches"]] == [sent.id]
+    hit = found["matches"][0]
+    assert hit["parts"][1] == "ПОДТВЕРДИТЕ"
+    assert hit["snippet"] == "Привет, ПОДТВЕРДИТЕ деплой"
+    assert hit["thread"] == sent.thread
+    assert hit["from"] == "personal"
+    assert hit["to"] == "owner"
+    assert hit["kind"] == "text"
+    assert hit["title"] == "Привет, ПОДТВЕРДИТЕ деплой"
+    assert found["truncated"] is False
+
+
+def test_search_matches_an_attachment_name(client: Client, personal: Bus, tmp_path: Path) -> None:
+    msg_id = send_file(personal, "owner", tmp_path, "Отчёт-Q3.txt", b"data")
+    _, found = search(client, "отчёт-q3")
+    assert [m["id"] for m in found["matches"]] == [msg_id]
+    assert found["matches"][0]["parts"][1] == ""
+
+
+def test_search_matches_sender_recipient_kind_and_id(client: Client, personal: Bus) -> None:
+    sent = personal.send("owner", "plain words", kind="task")
+    for query in ("PERSONAL", "owner", "TASK", sent.id.lower()):
+        _, found = search(client, query)
+        assert sent.id in [m["id"] for m in found["matches"]], query
+
+
+def test_search_is_scoped_to_threads_that_involve_the_viewer(
+    client: Client, owner_store: Store, personal: Bus
+) -> None:
+    mine = personal.send("owner", "needle in my thread")
+    outsider = Bus(owner_store, "stranger", rate_limit=1000)
+    outsider.send("personal", "needle in a foreign thread")
+    _, found = search(client, "needle")
+    assert [m["id"] for m in found["matches"]] == [mine.id]
+
+
+def test_search_returns_newest_first(client: Client, personal: Bus, owner: Bus) -> None:
+    first = personal.send("owner", "needle one")
+    second = owner.send("personal", "needle two", reply_to=first.id, kind="text")
+    third = personal.send("owner", "needle three")
+    _, found = search(client, "needle")
+    assert [m["id"] for m in found["matches"]] == [third.id, second.id, first.id]
+
+
+def test_search_caps_at_one_hundred_and_flags_truncation(client: Client, personal: Bus) -> None:
+    sent = [personal.send("owner", f"needle {i}") for i in range(web.SEARCH_LIMIT + 5)]
+    _, found = search(client, "needle")
+    assert len(found["matches"]) == web.SEARCH_LIMIT
+    assert found["truncated"] is True
+    assert found["matches"][0]["id"] == sent[-1].id
+
+
+def test_search_exactly_at_the_cap_is_not_truncated(client: Client, personal: Bus) -> None:
+    for i in range(web.SEARCH_LIMIT):
+        personal.send("owner", f"needle {i}")
+    _, found = search(client, "needle")
+    assert len(found["matches"]) == web.SEARCH_LIMIT
+    assert found["truncated"] is False
+
+
+@pytest.mark.parametrize("query", ["", "   ", "a", " a ", "x" * (web.SEARCH_MAX + 1)])
+def test_search_rejects_an_empty_short_or_long_query(client: Client, query: str) -> None:
+    status, body = search(client, query)
+    assert status == 400
+    assert body["error"]
+
+
+def test_search_without_a_query_parameter_is_a_400(client: Client) -> None:
+    status, _, _ = client.request("GET", "/api/search")
+    assert status == 400
+
+
+def test_search_trims_the_query(client: Client, personal: Bus) -> None:
+    sent = personal.send("owner", "needle")
+    status, found = search(client, "  needle  ")
+    assert status == 200
+    assert found["query"] == "needle"
+    assert [m["id"] for m in found["matches"]] == [sent.id]
+
+
+def test_search_of_a_query_of_the_longest_length_is_accepted(client: Client) -> None:
+    status, found = search(client, "x" * web.SEARCH_MAX)
+    assert status == 200
+    assert found["matches"] == []
+
+
+@pytest.mark.parametrize(
+    ("site", "allowed"),
+    [("same-origin", True), ("none", True), ("cross-site", False), ("same-site", False)],
+)
+def test_search_from_another_site_is_forbidden(
+    client: Client, personal: Bus, site: str, allowed: bool
+) -> None:
+    personal.send("owner", "needle")
+    status, found = search(client, "needle", headers={"Sec-Fetch-Site": site})
+    assert (status == 200) is allowed
+    assert ("matches" in found) is allowed
+
+
+def test_search_wrong_host_is_forbidden(client: Client, personal: Bus) -> None:
+    personal.send("owner", "needle")
+    status, found = search(client, "needle", host="evil.example")
+    assert status == 403
+    assert "matches" not in found
+
+
+def test_search_treats_metacharacters_and_html_literally(client: Client, personal: Bus) -> None:
+    plain = personal.send("owner", "abc and more")
+    literal = personal.send("owner", "keep <b>bold</b> and a.*b (x) [y] \\d+")
+    for query in ("<b>", ".*", "a.*b", "(x)", "[y]", "\\d+"):
+        _, found = search(client, query)
+        assert [m["id"] for m in found["matches"]] == [literal.id], query
+    _, found = search(client, "<b>")
+    assert found["matches"][0]["parts"] == ["keep ", "<b>", "bold</b> and a.*b (x) [y] \\d+"]
+    assert plain.id not in [m["id"] for m in found["matches"]]
+
+
+def test_search_is_a_503_when_sync_fails(serve: ServerFactory) -> None:
+    def boom() -> None:
+        raise OSError("secret detail")
+
+    status, body = search(serve(sync=boom), "needle")
+    assert status == 503
+    assert body == {"error": "OSError"}
+
+
+def test_snippet_has_no_ellipsis_for_a_short_body() -> None:
+    assert web.snippet("hello world", "WORLD") == ("hello ", "world", "")
+
+
+def test_snippet_ellipses_at_both_ends() -> None:
+    body = "a" * 300 + "NEEDLE" + "b" * 300
+    before, hit, after = web.snippet(body, "needle")
+    assert hit == "NEEDLE"
+    assert before.startswith("…")
+    assert after.endswith("…")
+    assert len(before) + len(hit) + len(after) <= web.SNIPPET_WIDTH + 3
+
+
+def test_snippet_ellipsis_only_at_the_cut_end() -> None:
+    before, _, after = web.snippet("needle" + "z" * 400, "needle")
+    assert not before.startswith("…")
+    assert after.endswith("…")
+    before, _, after = web.snippet("z" * 400 + "needle", "needle")
+    assert before.startswith("…")
+    assert not after.endswith("…")
+
+
+def test_snippet_without_a_body_match_shows_the_start_of_the_body() -> None:
+    before, hit, after = web.snippet("x" * 400, "needle")
+    assert hit == ""
+    assert before == ""
+    assert after == "x" * web.SNIPPET_WIDTH + "…"
+
+
+def test_snippet_collapses_whitespace() -> None:
+    assert web.snippet("a\n\n  b needle\tc", "needle") == ("a b ", "needle", " c")
+
+
+def test_snippet_folds_characters_whose_casefold_changes_the_length() -> None:
+    before, hit, after = web.snippet("Straße und Maße", "maße")
+    assert (before, hit, after) == ("Straße und ", "Maße", "")
+    assert web.snippet("Straße und Maße", "ss") == ("Stra", "ß", "e und Maße")
+
+
+def test_search_messages_pure_ordering_and_truncation() -> None:
+    messages = [make_message(f"needle {n}", n=n, id=f"m{n:03d}") for n in range(7)]
+    rows, truncated = web.search_messages({"T1": messages}, "NEEDLE", limit=3)
+    assert [r["id"] for r in rows] == ["m006", "m005", "m004"]
+    assert truncated is True
+    rows, truncated = web.search_messages({"T1": messages}, "needle 3", limit=3)
+    assert [r["id"] for r in rows] == ["m003"]
+    assert truncated is False
+
+
+def test_app_js_search_builds_the_highlight_from_dom_nodes(client: Client) -> None:
+    _, _, js = client.request("GET", "/app.js")
+    text = js.decode()
+    assert "innerHTML" not in text
+    assert "Поиск по сообщениям" in text
+    assert "ничего не найдено" in text
+    assert "'/api/search?q=' + encodeURIComponent(query)" in text
+    assert "setTimeout(runSearch, 250)" in text
+    assert "ev.key === 'Escape'" in text
+    assert "node.dataset.msgId = m.id" in text
+    marked = _js_function(text, "marked")
+    assert "el('mark', {}, parts[1])" in marked

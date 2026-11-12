@@ -143,6 +143,11 @@ the hub URL.
   message to you is a `result` or `await_human` (the page says so above the box).
 - A "Написать personal" box (the peer's name) starts a new thread with a text message.
 - Sending goes through the same checks as the CLI: secret scan, reply rules, rate limit.
+- The "Поиск по сообщениям" box above the list searches the messages of your threads
+  (`GET /api/search?q=`): a case-insensitive substring of the body, sender, recipient,
+  kind, message id or an attachment name; 2 to 200 characters, newest first, at most 100
+  results (the page says when there are more). Clicking a result opens its thread at
+  that message; Esc or an empty box returns to the thread list.
 
 ## Разработка
 
