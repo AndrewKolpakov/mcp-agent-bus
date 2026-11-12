@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.client
 import json
 import re
@@ -14,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from agent_bus import config, web
+from agent_bus import config, viewer, web
 from agent_bus.bus import Bus
 from agent_bus.remote import HubStore
 from agent_bus.store import Store
@@ -36,11 +38,14 @@ class Client:
         host: str | None = None,
         raw: bytes | None = None,
         content_length: int | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
             conn.putrequest(method, path, skip_host=True)
             conn.putheader("Host", host or f"127.0.0.1:{self.port}")
+            for name, value in (headers or {}).items():
+                conn.putheader(name, value)
             token = self.server.csrf if csrf == "" else csrf
             if token is not None:
                 conn.putheader("X-CSRF-Token", token)
@@ -2535,3 +2540,246 @@ def test_voice_keeps_the_csp_unchanged(client: Client) -> None:
     for path in ("/", "/app.js", "/app.css"):
         _, headers, _ = client.request("GET", path)
         assert headers["Content-Security-Policy"] == "default-src 'self'"
+
+
+# -- attachments opened in their own tab ----------------------------------------
+
+
+def send_file(sender: Bus, to: str, tmp_path: Path, name: str, data: bytes) -> str:
+    """Send one attachment; return the message id."""
+    path = tmp_path / "out" / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(data)
+    return sender.send(to, "see file", attachments=[path]).id
+
+
+def get_attachment(client: Client, msg_id: str, index: int = 0, **kw: Any) -> Any:
+    return client.request("GET", f"/attachment/{msg_id}/{index}", **kw)
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"\x00\x00\x00\rIHDR" + bytes(17)
+
+
+def test_markdown_attachment_is_rendered_with_its_html_escaped(
+    client: Client, personal: Bus, tmp_path: Path
+) -> None:
+    md = (
+        "# Plan <b>now</b>\n\n"
+        "<script>alert(1)</script>\n\n"
+        "Some **bold** and `code<x>` and [a link](https://example.com/?q=1&r=2).\n"
+        "[evil](javascript:alert) <img src=x onerror=alert(1)>\n\n"
+        "- one\n  - nested\n\n"
+        "| a | b |\n|---|---|\n| <i>1</i> | 2 |\n"
+    )
+    msg_id = send_file(personal, "owner", tmp_path, "plan.md", md.encode())
+    status, headers, data = get_attachment(client, msg_id)
+    assert status == 200
+    assert headers["Content-Type"] == "text/html; charset=utf-8"
+    assert headers["Content-Disposition"].startswith('inline; filename="plan.md"')
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert headers["Cache-Control"] == "no-store"
+    csp = headers["Content-Security-Policy"]
+    assert csp == viewer.PAGE_CSP
+    assert "default-src 'none'" in csp
+    assert "sandbox" in csp
+    assert "script-src" not in csp
+    assert "unsafe" not in csp
+    page = data.decode()
+    assert "<script" not in page
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in page
+    assert "<img" not in page
+    assert "&lt;img src=x onerror=alert(1)&gt;" in page
+    assert "javascript:" not in page
+    assert "evil" in page
+    assert "<h1>Plan &lt;b&gt;now&lt;/b&gt;</h1>" in page
+    assert "<strong>bold</strong>" in page
+    assert "<code>code&lt;x&gt;</code>" in page
+    assert '<a href="https://example.com/?q=1&amp;r=2" rel="noopener noreferrer">a link</a>' in page
+    assert "<li>nested" in page
+    assert "<td>&lt;i&gt;1&lt;/i&gt;</td>" in page
+    assert "<title>plan.md</title>" in page
+
+
+def test_rendered_page_style_is_the_one_its_csp_allows(
+    client: Client, personal: Bus, tmp_path: Path
+) -> None:
+    msg_id = send_file(personal, "owner", tmp_path, "a.md", b"# x")
+    _, headers, data = get_attachment(client, msg_id)
+    style = re.search(r"<style>(.*?)</style>", data.decode(), re.S)
+    assert style is not None
+    digest = base64.b64encode(hashlib.sha256(style.group(1).encode()).digest()).decode()
+    assert f"style-src 'sha256-{digest}'" in headers["Content-Security-Policy"]
+    assert "prefers-color-scheme: dark" in style.group(1)
+
+
+def test_text_attachment_is_shown_escaped_in_a_pre(
+    client: Client, personal: Bus, tmp_path: Path
+) -> None:
+    msg_id = send_file(personal, "owner", tmp_path, "page.html", b"<b>hi</b>\nline 2 & more\n")
+    status, headers, data = get_attachment(client, msg_id)
+    assert status == 200
+    assert headers["Content-Type"] == "text/html; charset=utf-8"
+    assert headers["Content-Disposition"].startswith("inline;")
+    assert headers["Content-Security-Policy"] == viewer.PAGE_CSP
+    page = data.decode()
+    assert '<main class="text">' in page
+    assert "<pre>&lt;b&gt;hi&lt;/b&gt;\nline 2 &amp; more\n</pre>" in page
+    assert "<b>" not in page
+
+
+def test_image_attachment_is_served_inline_as_its_type(
+    client: Client, personal: Bus, tmp_path: Path
+) -> None:
+    msg_id = send_file(personal, "owner", tmp_path, "shot.png", PNG)
+    status, headers, data = get_attachment(client, msg_id)
+    assert status == 200
+    assert headers["Content-Type"] == "image/png"
+    assert headers["Content-Disposition"].startswith('inline; filename="shot.png"')
+    assert headers["Content-Security-Policy"] == viewer.IMAGE_CSP
+    assert headers["X-Content-Type-Options"] == "nosniff"
+    assert data == PNG
+
+
+@pytest.mark.parametrize(
+    ("data", "content_type"),
+    [
+        (b"\xff\xd8\xff\xe0" + bytes(8), "image/jpeg"),
+        (b"GIF89a" + bytes(8), "image/gif"),
+        (b"RIFF\x00\x00\x00\x00WEBPVP8 " + bytes(4), "image/webp"),
+    ],
+)
+def test_image_type_comes_from_the_bytes(data: bytes, content_type: str) -> None:
+    assert viewer.view("picture", data).content_type == content_type
+
+
+def test_a_png_name_without_png_bytes_is_never_served_as_an_image(
+    client: Client, personal: Bus, tmp_path: Path
+) -> None:
+    msg_id = send_file(personal, "owner", tmp_path, "fake.png", b"<svg onload=alert(1)>")
+    _, headers, data = get_attachment(client, msg_id)
+    assert headers["Content-Type"] == "text/html; charset=utf-8"
+    assert b"&lt;svg onload=alert(1)&gt;" in data
+    assert b"<svg" not in data
+
+
+def test_binary_attachment_is_offered_as_a_download(
+    client: Client, personal: Bus, tmp_path: Path
+) -> None:
+    blob = b"\x00\x01\xfe\xff binary"
+    msg_id = send_file(personal, "owner", tmp_path, "отчёт.bin", blob)
+    status, headers, data = get_attachment(client, msg_id)
+    assert status == 200
+    assert headers["Content-Type"] == "application/octet-stream"
+    disposition = headers["Content-Disposition"]
+    assert disposition.startswith('attachment; filename="')
+    assert "filename*=UTF-8''%D0%BE%D1%82%D1%87%D1%91%D1%82.bin" in disposition
+    assert headers["Content-Security-Policy"] == viewer.DOWNLOAD_CSP
+    assert data == blob
+
+
+def test_attachment_is_chosen_by_its_position(
+    client: Client, personal: Bus, tmp_path: Path
+) -> None:
+    first = tmp_path / "a.txt"
+    second = tmp_path / "b.txt"
+    first.write_text("first file")
+    second.write_text("second file")
+    msg = personal.send("owner", "two files", attachments=[first, second])
+    assert b"second file" in get_attachment(client, msg.id, 1)[2]
+    assert b"first file" in get_attachment(client, msg.id, 0)[2]
+    view = open_thread(client, msg.thread)
+    assert view["messages"][0]["id"] == msg.id
+    assert view["messages"][0]["attachments"] == ["a.txt", "b.txt"]
+
+
+def test_my_own_sent_attachment_can_be_opened(client: Client, owner: Bus, tmp_path: Path) -> None:
+    msg_id = send_file(owner, "personal", tmp_path, "mine.txt", b"sent by me")
+    status, _, data = get_attachment(client, msg_id)
+    assert status == 200
+    assert b"sent by me" in data
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/attachment/01NOSUCHMESSAGE00000000000/0",
+        "/attachment/{msg}/1",
+        "/attachment/{msg}/-1",
+        "/attachment/{msg}/x",
+        "/attachment/{msg}/a.txt",
+        "/attachment/{msg}/0/extra",
+        "/attachment/{msg}/../0",
+        "/attachment/{msg}",
+        "/attachment/%2e%2e/0",
+        "/attachment/{plain}/0",
+    ],
+)
+def test_unknown_message_or_attachment_is_404(
+    client: Client, personal: Bus, tmp_path: Path, path: str
+) -> None:
+    msg_id = send_file(personal, "owner", tmp_path, "a.txt", b"hello")
+    plain = personal.send("owner", "no files").id
+    status, _, data = client.request("GET", path.format(msg=msg_id, plain=plain))
+    assert status == 404
+    assert b"hello" not in data
+
+
+def test_attachment_of_a_message_not_mine_is_404(
+    client: Client, owner_store: Store, personal: Bus, tmp_path: Path
+) -> None:
+    legion = Bus(owner_store, "legion", rate_limit=1000)
+    msg_id = send_file(legion, "personal", tmp_path, "private.txt", b"for personal only")
+    assert personal.attachments(msg_id)
+    status, _, data = get_attachment(client, msg_id)
+    assert status == 404
+    assert b"for personal only" not in data
+
+
+def test_changed_attachment_bytes_are_never_served(
+    client: Client, owner_store: Store, personal: Bus, tmp_path: Path
+) -> None:
+    msg_id = send_file(personal, "owner", tmp_path, "a.txt", b"original")
+    [(_, path)] = personal.attachments(msg_id)
+    path.chmod(0o600)
+    path.write_bytes(b"tampered")
+    status, _, data = get_attachment(client, msg_id)
+    assert status == 404
+    assert b"tampered" not in data
+
+
+def test_attachment_wrong_host_is_forbidden(client: Client, personal: Bus, tmp_path: Path) -> None:
+    msg_id = send_file(personal, "owner", tmp_path, "a.txt", b"hello")
+    for host in ("evil.example", f"evil.example:{client.port}", "127.0.0.1:1"):
+        status, _, data = get_attachment(client, msg_id, host=host)
+        assert status == 403, host
+        assert b"hello" not in data
+    status, _, _ = get_attachment(client, msg_id, host=f"localhost:{client.port}")
+    assert status == 200
+
+
+@pytest.mark.parametrize(
+    ("site", "allowed"),
+    [
+        ("same-origin", True),
+        ("none", True),
+        ("cross-site", False),
+        ("same-site", False),
+    ],
+)
+def test_attachment_from_another_site_is_forbidden(
+    client: Client, personal: Bus, tmp_path: Path, site: str, allowed: bool
+) -> None:
+    msg_id = send_file(personal, "owner", tmp_path, "a.txt", b"hello")
+    status, _, data = get_attachment(client, msg_id, headers={"Sec-Fetch-Site": site})
+    assert (status == 200) is allowed
+    assert (b"hello" in data) is allowed
+
+
+def test_app_js_links_each_attachment_to_its_own_tab(client: Client) -> None:
+    _, _, js = client.request("GET", "/app.js")
+    text = js.decode()
+    assert "innerHTML" not in text
+    message = _js_function(text, "message")
+    assert "'/attachment/' + encodeURIComponent(m.id) + '/' + i" in message
+    assert "el('a', { href, target: '_blank', rel: 'noopener' }, name)" in message
+    assert "m.attachments.join(" not in message
