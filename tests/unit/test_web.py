@@ -643,14 +643,46 @@ def test_app_js_a_radio_choice_never_carries_to_a_newer_open_task(client: Client
     assert "state.choiceFor = taskId;" in box.split("addEventListener('change'", 1)[1]
 
 
-def test_app_js_answer_control_is_three_radios_without_an_answer_button(client: Client) -> None:
+def test_app_js_answer_control_is_radios_without_an_answer_button(client: Client) -> None:
     _, _, js = client.request("GET", "/app.js")
     text = js.decode()
     box = _js_function(text, "answerBox")
-    assert "[['Да', 'да'], ['Нет', 'нет'], ['Текст', 'text']]" in box
+    # A task's own lettered options replace Да/Нет; Текст is always offered.
+    assert "const offered = view.open_task.options || [];" in box
+    assert "offered.map((o) => ['(' + o + ')', o])" in box
+    assert ": [['Да', 'да'], ['Нет', 'нет']];" in box
+    assert "[...quick, ['Текст', 'text']]" in box
     assert "type: 'radio'" in box
     assert "Ответить" not in text
     assert "innerHTML" not in box
+
+
+@pytest.mark.parametrize(
+    ("body", "options"),
+    [
+        ("Варианты: (а) правите вы; (б) разрешаете ak; (в) отложить.", ["а", "б", "в"]),
+        ("(а) переразметить; (б) научить судью. Рекомендация: (а).", ["а", "б"]),
+        ("Options: (a) send as is; (b) relax the rule.", ["a", "b"]),
+        ("Выбор:\nа) да\nб) нет\nв) позже", ["а", "б", "в"]),
+        ("Q143. (б) разрешаете ak; (а) правите вы.", ["а", "б"]),
+        ("(а) один вариант и больше ничего", []),
+        ("(б) и (в) без первого", []),
+        ("(а) и (в) с пропуском", []),
+        ("Нужна ещё одна фраза в терминале ak.", []),
+        ("Copyright (c) 2026 and (d)", []),
+        ("", []),
+    ],
+)
+def test_answer_options_reads_the_lettered_choices_a_task_offers(
+    body: str, options: list[str]
+) -> None:
+    assert web.answer_options(body) == options
+
+
+def test_open_task_carries_the_tasks_lettered_options(client: Client, personal: Bus) -> None:
+    task = personal.send("owner", "Q1. (а) да; (б) нет; (в) потом.", kind="task")
+    view = open_thread(client, task.thread)
+    assert view["open_task"] == {"id": task.id, "options": ["а", "б", "в"]}
 
 
 def test_app_js_yes_no_starts_a_five_second_countdown_with_a_cancel(client: Client) -> None:
@@ -981,7 +1013,7 @@ def test_a_text_reply_makes_a_task_discussed_not_answered(
     assert thread_row(client, task.thread)["status"] == "discussed"
     assert thread_row(client, untouched.thread)["status"] == "waiting"
     view = open_thread(client, task.thread)
-    assert view["open_task"] == {"id": task.id}
+    assert view["open_task"] == {"id": task.id, "options": []}
     assert thread_row(client, task.thread)["status"] == "discussed"
 
 
@@ -1144,11 +1176,11 @@ def test_open_task_is_the_newest_unanswered_task_to_me(
     t1 = personal.send("owner", "first task", kind="task")
     t2 = personal.send("owner", "second task", kind="task", reply_to=t1.id)
     personal.send("owner", "a plain note", kind="text", reply_to=t1.id)
-    assert open_thread(client, t1.thread)["open_task"] == {"id": t2.id}
+    assert open_thread(client, t1.thread)["open_task"] == {"id": t2.id, "options": []}
 
     owner.send("personal", "да", kind="result", reply_to=t2.id)
     view = open_thread(client, t1.thread)
-    assert view["open_task"] == {"id": t1.id}
+    assert view["open_task"] == {"id": t1.id, "options": []}
     assert view["answered_task"] is None
 
 
@@ -1164,7 +1196,7 @@ def test_a_new_task_in_an_answered_thread_flips_it_back_to_waiting(
     assert task2.reply_to is None
     assert thread_row(client, task1.thread)["status"] == "waiting"
     view = open_thread(client, task1.thread)
-    assert view["open_task"] == {"id": task2.id}
+    assert view["open_task"] == {"id": task2.id, "options": []}
     assert view["answered_task"] is None
     assert [m["id"] for m in view["messages"]][-1] == task2.id
 
@@ -1199,7 +1231,7 @@ def test_the_owners_answer_goes_to_the_latest_open_task_of_the_thread(
     owner.send("personal", "да", kind="result", reply_to=task1.id)
     task2 = personal.send("owner", "second", kind="task", thread=task1.thread)
     view = open_thread(client, task1.thread)
-    assert view["open_task"] == {"id": task2.id}
+    assert view["open_task"] == {"id": task2.id, "options": []}
 
     status, _ = client.post(
         "/api/reply", {"msg_id": view["open_task"]["id"], "kind": "result", "body": "нет"}
@@ -1240,7 +1272,7 @@ def test_open_task_is_null_without_a_task(client: Client, personal: Bus) -> None
 def test_a_text_reply_leaves_the_task_open(client: Client, owner: Bus, personal: Bus) -> None:
     task = personal.send("owner", "decide", kind="task")
     owner.send("personal", "a remark", kind="text", reply_to=task.id)
-    assert open_thread(client, task.thread)["open_task"] == {"id": task.id}
+    assert open_thread(client, task.thread)["open_task"] == {"id": task.id, "options": []}
 
 
 def test_answered_task_carries_my_result_body(client: Client, owner: Bus, personal: Bus) -> None:
@@ -1757,9 +1789,7 @@ def _voice_run(client: Client, tmp_path: Path, body: str) -> Any:
     node = shutil.which("node")
     assert node, "node is required on PATH for the voice behaviour tests"
     section = _voice_section(client)
-    script = (
-        _VOICE_PRELUDE.replace("__SECTION__", json.dumps(section)) + body + _VOICE_POSTLUDE
-    )
+    script = _VOICE_PRELUDE.replace("__SECTION__", json.dumps(section)) + body + _VOICE_POSTLUDE
     path = tmp_path / "voice_probe.js"
     path.write_text(script, encoding="utf-8")
     proc = subprocess.run(
@@ -1862,9 +1892,7 @@ out = {
 
 
 @pytest.mark.parametrize("key", ["webkitSpeechRecognition", "SpeechRecognition"])
-def test_voice_supported_browser_enables_the_mic(
-    client: Client, tmp_path: Path, key: str
-) -> None:
+def test_voice_supported_browser_enables_the_mic(client: Client, tmp_path: Path, key: str) -> None:
     out = _voice_run(
         client,
         tmp_path,
@@ -2154,9 +2182,7 @@ out = { threw };
 
 
 @pytest.mark.parametrize("code", ["not-allowed", "service-not-allowed"])
-def test_voice_permission_errors_disable_the_mic(
-    client: Client, tmp_path: Path, code: str
-) -> None:
+def test_voice_permission_errors_disable_the_mic(client: Client, tmp_path: Path, code: str) -> None:
     out = _voice_run(
         client,
         tmp_path,
@@ -2371,9 +2397,7 @@ out.restarted = Rec.instances.length === 2 && Rec.instances[1].starts === 1;
     assert out["restarted"] is True
 
 
-def test_voice_stop_in_ends_only_a_session_inside_the_root(
-    client: Client, tmp_path: Path
-) -> None:
+def test_voice_stop_in_ends_only_a_session_inside_the_root(client: Client, tmp_path: Path) -> None:
     out = _voice_run(
         client,
         tmp_path,
@@ -2445,9 +2469,7 @@ out = { during, stillRecording, settled, cls, value: field.value, say: state.say
     assert out["say"] == ""
 
 
-def test_voice_detached_field_is_not_written_by_late_events(
-    client: Client, tmp_path: Path
-) -> None:
+def test_voice_detached_field_is_not_written_by_late_events(client: Client, tmp_path: Path) -> None:
     out = _voice_run(
         client,
         tmp_path,
