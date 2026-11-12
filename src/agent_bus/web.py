@@ -17,11 +17,12 @@ import threading
 from collections.abc import Callable
 from typing import Any, cast
 
-from agent_bus import config
+from agent_bus import config, viewer
 from agent_bus.backend import open_backend
-from agent_bus.bus import Bus, BusError
+from agent_bus.bus import Bus, BusError, HubUnavailableError
 from agent_bus.models import Kind, MessageEvent
 from agent_bus.state import BusState
+from agent_bus.store import AttachmentError
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 DEFAULT_PORT = 8765
@@ -29,6 +30,8 @@ DEFAULT_PEER = "personal"
 READ_SHOWN = 20
 """How many already-read messages the inbox returns after every unread one."""
 MAX_BODY_BYTES = 1024 * 1024
+ATTACHMENT_PATH = re.compile(r"/attachment/([0-9A-Za-z]{1,64})/(\d{1,3})")
+"""`/attachment/<msg_id>/<index>`: the index-th attachment of a message, shown in its own tab."""
 
 _NO_REPLY_KINDS = frozenset({"result", "await_human"})
 
@@ -153,11 +156,21 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     # -- plumbing ---------------------------------------------------------
 
-    def _send(self, status: int, payload: bytes, content_type: str) -> None:
+    def _send(
+        self,
+        status: int,
+        payload: bytes,
+        content_type: str,
+        *,
+        csp: str = "default-src 'self'",
+        extra: dict[str, str] | None = None,
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Content-Security-Policy", "default-src 'self'")
+        self.send_header("Content-Security-Policy", csp)
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
@@ -214,6 +227,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._guarded(self._inbox)
         elif path == "/api/threads":
             self._guarded(self._threads)
+        elif (match := ATTACHMENT_PATH.fullmatch(path)) is not None:
+            self._attachment(match.group(1), int(match.group(2)))
         else:
             self._json(404, {"error": "not found"})
 
@@ -256,6 +271,44 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 sync()
             except Exception as exc:
                 raise _SyncError(type(exc).__name__) from None
+
+    def _attachment(self, msg_id: str, index: int) -> None:
+        """One attachment of a message to or from me, rendered for a browser tab.
+
+        It is read through `Bus.attachments`, which refuses a message I am not part
+        of and hands on only bytes that match the sha256 the message names; the
+        file is chosen by its position in the message, never by a name or a path.
+        A page of another site can link here but never read the answer, and one
+        that is not this page's own is refused when the browser says so.
+        """
+        if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+            self._json(403, {"error": "cross-site request"})
+            return
+        try:
+            with self.server.lock:
+                self._sync()
+                files = self.server.bus.attachments(msg_id)
+                if index >= len(files):
+                    raise BusError(f"message {msg_id} has no attachment {index}")
+                attachment, path = files[index]
+                data = path.read_bytes()
+        except _SyncError as exc:
+            self._json(503, {"error": exc.name})
+            return
+        except HubUnavailableError:
+            self._json(503, {"error": "hub unavailable"})
+            return
+        except (BusError, AttachmentError, OSError):
+            self._json(404, {"error": "not found"})
+            return
+        shown = viewer.view(attachment.name, data)
+        self._send(
+            200,
+            shown.body,
+            shown.content_type,
+            csp=shown.csp,
+            extra={"Content-Disposition": shown.disposition, "X-Frame-Options": "DENY"},
+        )
 
     def _backend(self) -> dict[str, str | None]:
         hub = self.server.hub
@@ -988,7 +1041,14 @@ APP_JS = """\
     const node = el('div', { class: 'msg' + (m.mine ? ' mine' : '') });
     const bubble = el('div', { class: 'bubble' }, el('div', { class: 'body' }, m.body));
     if (m.attachments.length) {
-      bubble.append(el('div', { class: 'meta' }, 'attachments: ' + m.attachments.join(', ')));
+      // Each name opens the file rendered in its own tab, chosen by its position.
+      const files = el('div', { class: 'meta attachments' }, 'attachments: ');
+      m.attachments.forEach((name, i) => {
+        if (i) files.append(', ');
+        const href = '/attachment/' + encodeURIComponent(m.id) + '/' + i;
+        files.append(el('a', { href, target: '_blank', rel: 'noopener' }, name));
+      });
+      bubble.append(files);
     }
     node.append(bubble);
     // The kind is shown only when it is not plain text.
