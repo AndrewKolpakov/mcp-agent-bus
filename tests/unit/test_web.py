@@ -90,6 +90,17 @@ def personal(owner_store: Store) -> Bus:
     return Bus(owner_store, "personal", rate_limit=1000)
 
 
+def make_known(bus: Bus) -> Bus:
+    """Put `bus` on the roster of a local bus without touching the owner's inbox."""
+    bus.send("nobody", "hello", kind="text")
+    return bus
+
+
+@pytest.fixture
+def known_personal(personal: Bus) -> Bus:
+    return make_known(personal)
+
+
 ServerFactory = Callable[..., Client]
 
 
@@ -255,7 +266,7 @@ def test_reply_to_an_unknown_message_is_refused(client: Client) -> None:
 
 
 def test_a_body_with_a_secret_is_refused_with_the_leak_scan_message(
-    client: Client, personal: Bus
+    client: Client, known_personal: Bus, personal: Bus
 ) -> None:
     secret = "gh" + "p_" + "A" * 36
     status, data = client.post("/api/send", {"body": f"here: {secret}"})
@@ -273,7 +284,9 @@ def test_a_body_with_a_secret_is_refused_with_the_leak_scan_message(
     assert personal.inbox() == []
 
 
-def test_send_reaches_the_default_peer(client: Client, personal: Bus) -> None:
+def test_send_without_to_reaches_the_configured_peer(
+    client: Client, known_personal: Bus, personal: Bus
+) -> None:
     status, data = client.post("/api/send", {"body": "hello personal"})
     assert status == 200
     inbox = personal.inbox()
@@ -284,7 +297,7 @@ def test_send_reaches_the_default_peer(client: Client, personal: Bus) -> None:
 
 
 def test_send_reaches_a_custom_peer(serve: ServerFactory, owner_store: Store) -> None:
-    other = Bus(owner_store, "legion", rate_limit=1000)
+    other = make_known(Bus(owner_store, "legion", rate_limit=1000))
     client = serve(peer="legion")
     assert client.get_json("/api/inbox")["peer"] == "legion"
     status, _ = client.post("/api/send", {"body": "hi legion"})
@@ -489,16 +502,21 @@ def test_app_js_is_the_messenger_page(client: Client) -> None:
     assert "/api/inbox" not in text
     assert "/api/ack" not in text
     assert "innerHTML" not in text
-    assert "el('select'" not in text
     assert "<select" not in text
 
 
 def test_app_js_labels_the_new_message_area_with_the_peer_name(client: Client) -> None:
     _, _, js = client.request("GET", "/app.js")
     text = js.decode()
-    # the label is built from the peer name the server sends, not a fixed word
-    assert re.search(r"Написать\s*['\"`]?\s*\+\s*[\w.]*peer\b", text)
+    # the label carries a select built from the peers the server sends, not a fixed name
+    assert "el('select'" in text
     assert "Написать personal" not in text
+    assert "innerHTML" not in text
+    block = text.split("const updateRecipients")[1].split("const updateChrome")[0]
+    assert "el('option', { value: n }, n)" in block
+    assert "localStorage" in block
+    assert "names[0]" in block
+    assert "to: state.newTo" in text
 
 
 def _js_function(text: str, name: str) -> str:
@@ -905,7 +923,8 @@ def open_thread(client: Client, thread: str) -> dict[str, Any]:
 def test_threads_envelope_has_me_peer_and_backend(client: Client, serve: ServerFactory) -> None:
     data = client.get_json("/api/threads")
     assert data["me"] == "owner"
-    assert data["peer"] == "personal"
+    assert data["peer"] is None
+    assert data["peers"] == []
     assert data["backend"] == {"mode": "local", "hub": None}
     assert data["threads"] == []
     hub = serve(hub="https://hub.example/x")
@@ -1470,6 +1489,12 @@ class _FakeHubApi:
 
 
 class _NoRegistry:
+    def live_agents(self) -> set[str]:
+        return set()
+
+    def statuses(self, agent: str) -> None:
+        return None
+
     def teammates(self, agent: str) -> None:
         return None
 
@@ -1534,7 +1559,7 @@ def test_a_result_to_another_task_is_not_blocked_by_an_earlier_answer(
 
 
 def test_send_still_opens_a_new_thread_that_appears_in_the_list(
-    client: Client, personal: Bus
+    client: Client, known_personal: Bus
 ) -> None:
     status, data = client.post("/api/send", {"body": "hello personal\nmore"})
     assert status == 200
@@ -2995,3 +3020,78 @@ def test_app_js_search_builds_the_highlight_from_dom_nodes(client: Client) -> No
     assert "node.dataset.msgId = m.id" in text
     marked = _js_function(text, "marked")
     assert "el('mark', {}, parts[1])" in marked
+
+
+# --- choosing the recipient of a new message ---------------------------------
+
+
+def _roster(owner_store: Store, *names: str) -> None:
+    for name in names:
+        make_known(Bus(owner_store, name, rate_limit=1000))
+
+
+def test_peers_payload_excludes_the_viewer_and_is_sorted(
+    client: Client, owner_store: Store, owner: Bus
+) -> None:
+    _roster(owner_store, "zeta", "personal", "alpha")
+    owner.send("alpha", "x", kind="text")
+    for path in ("/api/threads", "/api/inbox"):
+        data = client.get_json(path)
+        assert data["peers"] == ["alpha", "nobody", "personal", "zeta"]
+        assert "owner" not in data["peers"]
+        assert data["peer"] == "alpha"
+
+
+def test_send_to_a_chosen_peer(client: Client, owner_store: Store) -> None:
+    _roster(owner_store, "personal", "legion")
+    legion = Bus(owner_store, "legion", rate_limit=1000)
+    personal = Bus(owner_store, "personal", rate_limit=1000)
+    status, data = client.post("/api/send", {"body": "hi", "to": "legion"})
+    assert status == 200
+    assert [m.id for m in legion.inbox()] == [data["id"]]
+    assert personal.inbox() == []
+
+
+def test_send_to_an_unknown_peer_is_a_400_and_sends_nothing(
+    client: Client, owner_store: Store
+) -> None:
+    _roster(owner_store, "personal")
+    status, data = client.post("/api/send", {"body": "hi", "to": "ghost"})
+    assert status == 400
+    assert "ghost" in data["error"]
+    assert Bus(owner_store, "personal", rate_limit=1000).inbox() == []
+    assert Bus(owner_store, "ghost", rate_limit=1000).inbox() == []
+
+
+def test_send_to_the_viewer_is_a_400(client: Client, owner_store: Store, owner: Bus) -> None:
+    _roster(owner_store, "personal")
+    status, data = client.post("/api/send", {"body": "hi", "to": "owner"})
+    assert status == 400
+    assert "yourself" in data["error"]
+    assert owner.inbox() == []
+
+
+def test_send_with_a_non_string_to_is_a_400(client: Client, owner_store: Store) -> None:
+    _roster(owner_store, "personal")
+    status, _ = client.post("/api/send", {"body": "hi", "to": ["personal"]})
+    assert status == 400
+
+
+def test_send_without_to_needs_the_configured_peer_to_exist(
+    client: Client, owner_store: Store
+) -> None:
+    _roster(owner_store, "legion")
+    status, data = client.post("/api/send", {"body": "hi"})
+    assert status == 400
+    assert "to" in data["error"]
+
+
+def test_a_send_with_to_needs_the_csrf_token_and_the_own_host(
+    client: Client, owner_store: Store
+) -> None:
+    _roster(owner_store, "personal")
+    payload = {"body": "hi", "to": "personal"}
+    assert client.request("POST", "/api/send", payload, csrf="wrong")[0] == 403
+    assert client.request("POST", "/api/send", payload, csrf=None)[0] == 403
+    assert client.request("POST", "/api/send", payload, host="evil.example")[0] == 403
+    assert Bus(owner_store, "personal", rate_limit=1000).inbox() == []

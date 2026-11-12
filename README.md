@@ -132,6 +132,9 @@ the hub URL.
   selected thread, oldest message first, your own messages on the right. The list polls
   every 10 seconds (on a hub it syncs first) and never opens a thread by itself. On a
   narrow screen the panes stack.
+- New message: the compose box has a drop-down of the other agents on the bus (sorted, never
+  yourself). It preselects the last agent you chose for this hub and viewer (kept in the
+  browser's localStorage), else the first one; `POST /api/send` takes `to`.
 - Each thread has a status: "ждёт ответа" (a `task` to you has no `result` from you),
   "новое" (unread messages, no open task) or "отвечено"; unread messages are counted.
 - Opening a thread acks every unread message addressed to you in it.
