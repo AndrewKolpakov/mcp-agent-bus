@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import re
 import secrets
 import sys
 import threading
@@ -37,6 +38,39 @@ def reply_kinds(message: MessageEvent) -> list[str]:
     if message.kind in _NO_REPLY_KINDS:
         return []
     return ["text", "result"] if message.kind == "task" else ["text"]
+
+
+# The Cyrillic and the Latin alphabet from their first letter.
+_OPTION_ALPHABETS = (
+    "абвгдежзик",
+    "abcdefghij",
+)
+# An option marker is a single letter in parentheses, "(b)", or a letter and a closing
+# parenthesis at the start of a line, "b) ...".
+_OPTION_MARKER = re.compile(r"\(([а-яa-z])\)|(?m:^[ \t]*([а-яa-z])\))")  # noqa: RUF001
+
+
+def answer_options(body: str) -> list[str]:
+    """The lettered options a task offers, in order (for example a, b, c), or [] for none.
+
+    The letters count as options only when they run from the alphabet's first letter
+    without a gap and there are at least two of them, so a stray "(c)" in prose never
+    turns the answer control into a one-option choice.
+    """
+    seen: list[str] = []
+    for match in _OPTION_MARKER.finditer(body):
+        letter = match.group(1) or match.group(2)
+        if letter not in seen:
+            seen.append(letter)
+    for alphabet in _OPTION_ALPHABETS:
+        run: list[str] = []
+        for letter in alphabet:
+            if letter not in seen:
+                break
+            run.append(letter)
+        if len(run) >= 2:
+            return run
+    return []
 
 
 TITLE_MAX = 120
@@ -281,7 +315,11 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         answered = _my_results(messages, me)
         tasks = [m for m in messages if m.to == me and m.kind == "task"]
         open_tasks = [m for m in tasks if m.id not in answered]
-        open_task = {"id": open_tasks[-1].id} if open_tasks else None
+        open_task = (
+            {"id": open_tasks[-1].id, "options": answer_options(open_tasks[-1].body)}
+            if open_tasks
+            else None
+        )
         answered_task = None
         if open_task is None:
             for task in reversed(tasks):
@@ -1026,7 +1064,12 @@ APP_JS = """\
         return box;
       }
       const choices = el('div', { class: 'row' });
-      for (const [label, value] of [['Да', 'да'], ['Нет', 'нет'], ['Текст', 'text']]) {
+      // A task that offers lettered options is answered with its own letters; any other
+      // task gets the yes/no pair. The free-text choice is always there.
+      const offered = view.open_task.options || [];
+      const quick = offered.length ? offered.map((o) => ['(' + o + ')', o])
+        : [['Да', 'да'], ['Нет', 'нет']];
+      for (const [label, value] of [...quick, ['Текст', 'text']]) {
         const radio = el('input', { type: 'radio', name: 'answer-' + taskId, value: value });
         radio.checked = state.choice === value;
         radio.disabled = !!state.pending;
