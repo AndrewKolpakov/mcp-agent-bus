@@ -447,6 +447,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 threads.setdefault(m.thread, []).append(m)
         return state, threads
 
+    def _recipients(self) -> tuple[list[str], str | None]:
+        """Agents a new message may go to (never me), sorted, and the first as the fallback pick."""
+        bus = self.server.bus
+        names = sorted(p.name for p in bus.peers() if p.name != bus.me)
+        return names, (names[0] if names else None)
+
     def _threads(self) -> None:
         self._sync()
         server = self.server
@@ -466,9 +472,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 }
             )
         rows.sort(key=lambda r: str(r["last_time"]), reverse=True)
+        peers, peer = self._recipients()
         self._json(
             200,
-            {"me": me, "peer": server.peer, "backend": self._backend(), "threads": rows},
+            {
+                "me": me,
+                "peer": peer,
+                "peers": peers,
+                "backend": self._backend(),
+                "threads": rows,
+            },
         )
 
     def _thread_messages(self, data: dict[str, Any]) -> list[MessageEvent]:
@@ -573,9 +586,16 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             }
             for m in [*unread, *read]
         ]
+        peers, peer = self._recipients()
         self._json(
             200,
-            {"me": me, "peer": server.peer, "backend": self._backend(), "messages": shown},
+            {
+                "me": me,
+                "peer": peer,
+                "peers": peers,
+                "backend": self._backend(),
+                "messages": shown,
+            },
         )
 
     def _text(self, data: dict[str, Any], key: str) -> str:
@@ -605,7 +625,18 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def _new(self, data: dict[str, Any]) -> None:
         body = self._text(data, "body")
-        sent = self.server.bus.send(to=self.server.peer, body=body, kind="text")
+        names = self._recipients()[0]
+        if "to" in data:
+            to = self._text(data, "to")
+            if to == self.server.bus.me:
+                raise BusError("cannot send a message to yourself")
+            if to not in names:
+                raise BusError(f"unknown recipient: {to}")
+        elif self.server.peer in names:
+            to = self.server.peer
+        else:
+            raise BusError("to is required: name the agent to write to")
+        sent = self.server.bus.send(to=to, body=body, kind="text")
         self._json(200, {"id": sent.id})
 
     def _ack(self, data: dict[str, Any]) -> None:
@@ -705,6 +736,7 @@ h1 { font-size: 1.2rem; margin: 0 0 .5rem; }
   margin-bottom: .7rem; }
 .meta { color: #555; font-size: .85rem; margin-bottom: .3rem; }
 .body { white-space: pre-wrap; word-break: break-word; }
+.compose-label select { font: inherit; max-width: 60%; min-width: 0; }
 .row { display: flex; gap: .5rem; margin-top: .5rem; align-items: flex-start; }
 .panes { display: flex; gap: .8rem; align-items: stretch; flex: 1 1 auto; min-height: 0; }
 .list { flex: 0 0 340px; min-width: 0; overflow-y: auto; }
@@ -1022,7 +1054,7 @@ APP_JS = """\
 
   const state = {
     data: null, view: null, selected: null, error: '',
-    choice: '', choiceFor: null, say: '', newBody: draftGet('compose'),
+    choice: '', choiceFor: null, newTo: '', peersKey: null, say: '', newBody: draftGet('compose'),
     answerText: '', pending: null, sending: null, filter: storedFilter(),
     shownThread: null, msgsSig: '', msgsThread: null, replyKey: '', backendKey: '',
   };
@@ -1408,14 +1440,35 @@ APP_JS = """\
 
   const showError = () => { errorBox.textContent = state.error; };
 
+  // The recipient list is rebuilt only when it changes; the choice survives a poll, is
+  // remembered in localStorage, and falls back to the server's default when it is gone.
+  const updateRecipients = (data) => {
+    const names = Array.isArray(data.peers) ? data.peers : [];
+    const key = names.join('\n');
+    if (key !== state.peersKey) {
+      state.peersKey = key;
+      composeSelect.replaceChildren(...names.map((n) => el('option', { value: n }, n)));
+    }
+    if (!state.newTo) {
+      try { state.newTo = localStorage.getItem(toKey()) || ''; } catch (e) { state.newTo = ''; }
+    }
+    if (!names.includes(state.newTo)) state.newTo = names[0] || '';
+    composeSelect.value = state.newTo;
+    const none = names.length === 0;
+    composeSelect.disabled = none;
+    composeSend.disabled = none;
+    composeArea.disabled = none;
+    composeHint.textContent = none ? 'на шине нет других агентов' : '';
+    composeArea.placeholder = none ? 'Новое сообщение' : 'Новое сообщение для ' + state.newTo;
+  };
+
   const updateChrome = () => {
     const data = state.data;
     title.textContent = data ? 'agent-bus: ' + data.me : 'agent-bus';
     showError();
     panes.style.display = data ? '' : 'none';
     if (!data) return;
-    composeLabel.textContent = 'Написать ' + data.peer;
-    composeArea.placeholder = 'Новое сообщение для ' + data.peer;
+    updateRecipients(data);
     const backend = data.backend;
     const key = backend ? backend.mode + ':' + (backend.hub || '') : '';
     if (key === state.backendKey) return;
@@ -1539,7 +1592,18 @@ APP_JS = """\
   const backendBox = el('div', {});
   const errorBox = el('div', { class: 'error', id: 'error' }, '');
 
-  const composeLabel = el('div', { class: 'meta' }, 'Написать');
+  const toKey = () => {
+    const b = state.data && state.data.backend;
+    return 'compose-to:' + ((b && b.hub) || 'local') + ':' + (state.data ? state.data.me : '');
+  };
+  const composeSelect = el('select', { id: 'new-to', title: 'Кому' });
+  composeSelect.addEventListener('change', () => {
+    state.newTo = composeSelect.value;
+    try { localStorage.setItem(toKey(), composeSelect.value); } catch (e) { /* not remembered */ }
+    composeArea.placeholder = 'Новое сообщение для ' + composeSelect.value;
+  });
+  const composeLabel = el('div', { class: 'meta compose-label' }, 'Написать ', composeSelect);
+  const composeHint = el('div', { class: 'meta' }, '');
   const composeArea = el('textarea', { placeholder: 'Новое сообщение', id: 'new-area' });
   composeArea.value = state.newBody;
   composeArea.addEventListener('input', () => {
@@ -1548,16 +1612,17 @@ APP_JS = """\
   });
   const composeSend = el('button', {}, 'Отправить');
   composeSend.addEventListener('click', () => {
+    if (!state.newTo) return;
     voiceSettle(composeArea);
     act(
-      '/api/send', { body: composeArea.value },
+      '/api/send', { body: composeArea.value, to: state.newTo },
       () => { state.newBody = ''; composeArea.value = ''; draftDrop('compose'); },
     );
   });
   bindSend(composeArea, composeSend);
   const composeMic = micOf(composeArea);
   const composeCard = el('div', { class: 'card' },
-    composeLabel, composeArea,
+    composeLabel, composeHint, composeArea,
     el('div', { class: 'row' }, composeSend, ...(composeMic ? [composeMic] : [])));
 
   const filterButtons = {};
