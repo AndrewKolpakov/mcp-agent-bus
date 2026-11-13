@@ -65,12 +65,26 @@ class Config:
         return self.agent
 
 
+DIR_KEYS = ("AGENT_BUS_DIR", "CLAUDE_PLUGIN_OPTION_BUS_DIR")
+AGENT_KEYS = ("AGENT_BUS_AS", "AGENT_BUS_NAME", "CLAUDE_PLUGIN_OPTION_AGENT_NAME")
+HUB_KEYS = ("AGENT_BUS_VIA", "AGENT_BUS_HUB", "CLAUDE_PLUGIN_OPTION_HUB_URL")
+
+
+def _set(env: Mapping[str, str], key: str) -> str | None:
+    value = env.get(key, "").strip()
+    return value if value and not value.startswith("${") else None
+
+
 def _pick(env: Mapping[str, str], *keys: str) -> str | None:
     for key in keys:
-        value = env.get(key, "").strip()
-        if value and not value.startswith("${"):
+        if (value := _set(env, key)) is not None:
             return value
     return None
+
+
+def origin(env: Mapping[str, str], keys: tuple[str, ...]) -> str | None:
+    """The first of `keys` that `load` would take a value from, if any."""
+    return next((key for key in keys if _set(env, key) is not None), None)
 
 
 def load(
@@ -81,13 +95,11 @@ def load(
     hub: str | None = None,
 ) -> Config:
     env = os.environ if env is None else env
-    raw_dir = bus_dir or _pick(env, "AGENT_BUS_DIR", "CLAUDE_PLUGIN_OPTION_BUS_DIR")
-    raw_agent = agent or _pick(
-        env, "AGENT_BUS_AS", "AGENT_BUS_NAME", "CLAUDE_PLUGIN_OPTION_AGENT_NAME"
-    )
+    raw_dir = bus_dir or _pick(env, *DIR_KEYS)
+    raw_agent = agent or _pick(env, *AGENT_KEYS)
     raw_limit = _pick(env, "AGENT_BUS_RATE_LIMIT", "CLAUDE_PLUGIN_OPTION_RATE_LIMIT")
     raw_window = _pick(env, "AGENT_BUS_RATE_WINDOW", "CLAUDE_PLUGIN_OPTION_RATE_WINDOW_SECONDS")
-    raw_hub = hub or _pick(env, "AGENT_BUS_VIA", "AGENT_BUS_HUB", "CLAUDE_PLUGIN_OPTION_HUB_URL")
+    raw_hub = hub or _pick(env, *HUB_KEYS)
     raw_channel = (_pick(env, "AGENT_BUS_CHANNEL") or "1").lower()
     if raw_channel not in CHANNELS:
         raise ValueError(f"AGENT_BUS_CHANNEL must be 1, 0 or codex, got {raw_channel!r}")

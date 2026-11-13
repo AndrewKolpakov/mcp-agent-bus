@@ -306,6 +306,18 @@ class HubStore:
             added += fresh
 
 
+def mirror_last_seq(home: Path) -> int | None:
+    """The last seq in the mirror at `home`, or None when there is no mirror yet."""
+    try:
+        fd = os.open(home / LOG_NAME, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        return _last_seq(fd, os.fstat(fd).st_size)
+    finally:
+        os.close(fd)
+
+
 def _last_seq(fd: int, size: int) -> int:
     """The seq of the last whole line that has one; 0 for an empty mirror.
 
