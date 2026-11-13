@@ -36,7 +36,7 @@ def test_an_agent_added_to_a_team_can_write_to_teammates(
     hub = Hub(table, RecordingPusher())
     with pytest.raises(HubError, match="not on any of your teams"):
         hub.post_event("alice", {"to": "bob", "body": "x"})
-    assert run(table, "member", "add", "core", "bob") == 0
+    assert run(table, "team", "add", "core", "bob") == 0
     assert hub.post_event("alice", {"to": "bob", "body": "x"}).status == 200
     capsys.readouterr()
     run(table, "agent", "list")
@@ -77,7 +77,7 @@ def test_rotate_and_revoke_replace_and_drop_the_token(
 def test_membership_needs_an_existing_agent(
     table: Table, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert run(table, "member", "add", "core", "ghost") == 1
+    assert run(table, "team", "add", "core", "ghost") == 1
     assert "no agent 'ghost'" in capsys.readouterr().err
     assert table.members("core") == set()
     assert run(table, "token", "rotate", "ghost") == 1
@@ -100,14 +100,14 @@ def test_removing_an_agent_takes_its_view_so_a_new_one_cannot_read_it(
     assert len(hub.events("alice", {}).body.splitlines()) == 1
 
 
-def test_tail_prints_the_whole_log(table: Table, capsys: pytest.CaptureFixture[str]) -> None:
+def test_log_prints_the_whole_log(table: Table, capsys: pytest.CaptureFixture[str]) -> None:
     run(table, "agent", "add", "alice", "--team", "core")
     run(table, "agent", "add", "bob", "--team", "core")
     hub = Hub(table, RecordingPusher())
     for i in range(3):
         hub.post_event("alice", {"to": "bob", "body": f"m{i}"})
     capsys.readouterr()
-    run(table, "tail", "-n", "2")
+    run(table, "log", "-n", "2")
     out = capsys.readouterr().out
     assert "m1" in out
     assert "m2" in out
@@ -119,7 +119,7 @@ def test_a_team_without_members_leaves_the_list(
     table: Table, capsys: pytest.CaptureFixture[str]
 ) -> None:
     run(table, "agent", "add", "alice", "--team", "core")
-    run(table, "member", "remove", "core", "alice")
+    run(table, "team", "remove", "core", "alice")
     capsys.readouterr()
     run(table, "team", "list")
     assert capsys.readouterr().out == ""
@@ -133,12 +133,59 @@ def test_add_prints_everything_the_agent_owner_needs(
     token = token_of(out)
     assert f"hub:   {URL}" in out
     assert "agent: legion" in out
-    assert f"AGENT_BUS_HUB={URL} AGENT_BUS_NAME=legion" in out
-    assert "agent-bus hub-token" in out
+    assert f"agent-bus hub login --hub {URL}" in out
+    assert "AGENT_BUS_" not in out
     assert table.agent_for_token(token) == "legion"
     run(table, "agent", "add", "pipe", "--token-only")
     assert capsys.readouterr().out.strip().startswith("ab_")
 
 
 def test_handover_without_a_known_address_says_so() -> None:
-    assert "hub:   <hub address>" in admin.handover("legion", "ab_x", None)
+    text = admin.handover("legion", "ab_x", None)
+    assert "hub:   <hub address>" in text
+    assert "hub login --hub <hub address>" in text
+
+
+def test_old_names_still_work_and_say_their_new_ones(
+    table: Table, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(table, "agent", "add", "alice")
+    capsys.readouterr()
+    args = build_parser().parse_args(["admin", "member", "add", "core", "alice"])
+    assert (args.group, args.action) == ("team", "add")
+    assert args.renamed == ("admin member add", "admin team add")
+    assert admin.run(args, admin.HubRef(table, URL)) == 0
+    assert table.members("core") == {"alice"}
+    args = build_parser().parse_args(["admin", "member", "remove", "core", "alice"])
+    assert admin.run(args, admin.HubRef(table, URL)) == 0
+    assert table.members("core") == set()
+    args = build_parser().parse_args(["admin", "tail", "-n", "5"])
+    assert (args.group, args.action, args.last) == ("log", "log", 5)
+    assert args.renamed == ("admin tail", "admin log")
+    args = build_parser().parse_args(["admin", "--table", "t", "--hub-url", URL, "agent", "list"])
+    assert args.hub == URL
+
+
+def test_hub_options_go_anywhere_after_admin() -> None:
+    parse = build_parser().parse_args
+    for argv in (
+        ["admin", "--table", "t", "--hub", URL, "agent", "list"],
+        ["admin", "agent", "--table", "t", "list", "--hub", URL],
+        ["admin", "agent", "list", "--table", "t", "--hub", URL],
+        ["--hub", URL, "admin", "agent", "list", "--table", "t"],
+    ):
+        args = parse(argv)
+        assert (args.table, args.hub, args.group, args.action) == ("t", URL, "agent", "list")
+
+
+def test_a_hub_address_alone_does_not_name_the_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(admin.STACK_ENV, raising=False)
+    parse = build_parser().parse_args
+    with pytest.raises(SystemExit, match="--hub gives only the hub's address"):
+        admin.open_hub(parse(["admin", "agent", "list", "--hub", URL]))
+    with pytest.raises(SystemExit, match="name the hub with --stack"):
+        admin.open_hub(parse(["admin", "agent", "list"]))
+    with pytest.raises(SystemExit, match="not both"):
+        admin.open_hub(parse(["admin", "agent", "list", "--stack", "s", "--table", "t"]))
+    ref = admin.open_hub(parse(["admin", "agent", "list", "--table", "t", "--hub", URL]))
+    assert (ref.table.name, ref.url) == ("t", URL)

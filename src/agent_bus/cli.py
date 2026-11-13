@@ -24,25 +24,102 @@ from agent_bus.names import PERMISSION_RULE, PLUGIN_ID
 from agent_bus.store import EventStore
 
 
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="agent-bus",
-        description="Message bus between Claude Code sessions on different accounts.",
-    )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--bus-dir", help="bus directory (default: $AGENT_BUS_DIR or ~/.agent-bus)")
-    parser.add_argument(
+def _session_options() -> argparse.ArgumentParser:
+    """--as, --hub and --bus-dir, accepted before or after the command.
+
+    Defaults are suppressed so a flag given before the command is not reset
+    by the command's own parser; main() reads them with getattr.
+    """
+    options = argparse.ArgumentParser(add_help=False)
+    group = options.add_argument_group("agent and bus")
+    group.add_argument(
         "--as",
         dest="agent",
+        default=argparse.SUPPRESS,
         help="act as this agent (default: $AGENT_BUS_AS, then $AGENT_BUS_NAME)",
     )
-    parser.add_argument(
+    group.add_argument(
         "--hub",
-        help="use this hub's https address (default: $AGENT_BUS_VIA, then $AGENT_BUS_HUB)",
+        metavar="URL",
+        default=argparse.SUPPRESS,
+        help="the hub's https address (default: $AGENT_BUS_VIA, then $AGENT_BUS_HUB);"
+        " without one the bus is the local directory",
     )
-    sub = parser.add_subparsers(dest="command", metavar="<command>")
+    group.add_argument(
+        "--bus-dir",
+        metavar="DIR",
+        default=argparse.SUPPRESS,
+        help="bus directory (default: $AGENT_BUS_DIR or ~/.agent-bus)",
+    )
+    return options
 
-    send = sub.add_parser("send", help="send a message to another agent")
+
+class _Commands:
+    """Subcommands registered under a help section; unlisted ones stay hidden."""
+
+    def __init__(
+        self,
+        sub: argparse._SubParsersAction[argparse.ArgumentParser],
+        session: argparse.ArgumentParser,
+    ) -> None:
+        self.sub = sub
+        self.session = session
+        self.sections: dict[str, list[tuple[str, str]]] = {}
+
+    def note(self, section: str, name: str, text: str) -> None:
+        self.sections.setdefault(section, []).append((name, text))
+
+    def add(
+        self, section: str | None, name: str, text: str, **kwargs: object
+    ) -> argparse.ArgumentParser:
+        if section is not None:
+            self.note(section, name, text)
+        kwargs.setdefault("description", text)
+        return self.sub.add_parser(name, parents=[self.session], **kwargs)  # type: ignore[arg-type]
+
+    def hidden(self, name: str, **kwargs: object) -> argparse.ArgumentParser:
+        return self.sub.add_parser(name, **kwargs)  # type: ignore[arg-type]
+
+    def epilog(self) -> str:
+        width = max(len(name) for rows in self.sections.values() for name, _ in rows) + 2
+        blocks = [
+            f"{title}:\n" + "\n".join(f"  {name:<{width}}{text}" for name, text in rows)
+            for title, rows in self.sections.items()
+        ]
+        blocks.append(
+            "--as, --hub and --bus-dir go before or after the command.\n"
+            "Run agent-bus <command> --help for a command's options."
+        )
+        return "\n\n".join(blocks)
+
+
+def _log_options(parser: argparse.ArgumentParser, *, last: int | None) -> None:
+    parser.add_argument(
+        "-n", "--last", type=int, default=last, help="newest N (default %(default)s)"
+    )
+    parser.add_argument("--all", action="store_true", help="the whole log, no cap")
+    parser.add_argument("-f", "--follow", action="store_true", help="keep printing new events")
+    parser.add_argument("--json", action="store_true", help="raw log lines")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    session = _session_options()
+    parser = argparse.ArgumentParser(
+        prog="agent-bus",
+        usage="agent-bus [--as AGENT] [--hub URL] [--bus-dir DIR] <command> ...",
+        description="Message bus between Claude Code and Codex sessions,\n"
+        "on one machine or across machines through a hub.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        parents=[session],
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(
+        dest="command", metavar="<command>", prog="agent-bus", help=argparse.SUPPRESS
+    )
+    commands = _Commands(sub, session)
+
+    messages = "Messages"
+    send = commands.add(messages, "send", "send a message to another agent")
     send.add_argument("--to", required=True, help="recipient agent name")
     send.add_argument("--kind", choices=KINDS, default="text")
     send.add_argument("--reply-to", help="id of the message this answers")
@@ -52,11 +129,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     send.add_argument("body", help="message text, or '-' to read it from stdin")
 
-    inbox = sub.add_parser("inbox", help="list messages addressed to you")
+    inbox = commands.add(messages, "inbox", "list messages addressed to you")
     inbox.add_argument("--all", action="store_true", help="include acknowledged messages")
     inbox.add_argument("--json", action="store_true", help="one JSON event per line")
 
-    history = sub.add_parser("history", help="messages you sent and received, filtered")
+    history = commands.add(messages, "history", "messages you sent and received, filtered")
     history.add_argument("--from", dest="sender", help="only messages from this agent")
     history.add_argument("--thread", help="only this thread")
     history.add_argument("--since", help="ISO-8601 time or an age: 30m, 2h, 1d")
@@ -66,51 +143,76 @@ def build_parser() -> argparse.ArgumentParser:
     history.add_argument("--all", action="store_true", help="every match, no cap")
     history.add_argument("--json", action="store_true", help="one JSON event per line")
 
-    fetch = sub.add_parser("attachments", help="fetch a message's files, checked by sha256")
-    fetch.add_argument("msg_id")
-
-    ack = sub.add_parser("ack", help="mark messages as handled")
+    ack = commands.add(messages, "ack", "mark messages as handled")
     ack.add_argument("ids", nargs="+", metavar="id")
 
-    peers = sub.add_parser("peers", help="list other agents on the bus")
+    fetch = commands.add(messages, "attachments", "fetch a message's files, checked by sha256")
+    fetch.add_argument("msg_id")
+
+    peers = commands.add(messages, "peers", "other agents: live or not, busy with what")
     peers.add_argument("--json", action="store_true")
 
-    sub.add_parser("serve", help="run the MCP stdio server (Claude Code starts this)")
-
-    hook = sub.add_parser("hook", help="run a Claude Code hook (Claude Code starts this)")
-    hook.add_argument("event", choices=hooks.EVENTS)
-
-    sub.add_parser(
-        "hub-token",
-        help="store this agent's hub token, read from stdin, in a file only you can read",
+    _log_options(
+        commands.add(messages, "log", "the bus's event log, every event you can see"),
+        last=DEFAULT_HISTORY,
     )
-    sub.add_parser("sync", help="bring the local mirror of a hub up to date")
 
-    web = sub.add_parser("web", help="serve a local web page to read and answer your messages")
-    web.add_argument("--port", type=int, default=8765, help="port on 127.0.0.1 (default 8765)")
-
-    claude = sub.add_parser(
+    sessions = "Sessions"
+    claude = commands.add(
+        sessions,
         "claude",
-        help="start a Claude Code session on the bus",
+        "start a Claude Code session on the bus",
         description="Start Claude Code on the bus with the channel loaded, keeping the "
         "current environment (CLAUDE_CONFIG_DIR and the rest). --as and --hub pick the "
-        "agent and the hub for this session. Arguments after -- go to claude.",
+        "agent and the hub for this session over the plugin's settings. "
+        "Arguments after -- go to claude.",
     )
-    claude.add_argument("claude_args", nargs=argparse.REMAINDER, help="arguments for claude")
+    claude.add_argument("claude_args", nargs="*", metavar="-- ARGS", help="arguments for claude")
 
-    codex = sub.add_parser(
+    codex = commands.add(
+        sessions,
         "codex",
-        help="start a Codex session on the bus as this agent",
+        "start a Codex session on the bus",
         description="Start Codex with this agent's bus server, for this session only. "
         "Arguments after -- go to codex.",
     )
-    codex.add_argument("codex_args", nargs=argparse.REMAINDER, help="arguments for codex")
+    codex.add_argument("codex_args", nargs="*", metavar="-- ARGS", help="arguments for codex")
 
-    admin.add_parser(sub)
+    web = commands.add(sessions, "web", "a local web page to read and answer your messages")
+    web.add_argument("--port", type=int, default=8765, help="port on 127.0.0.1 (default 8765)")
 
-    tail = sub.add_parser("tail", help="print the event log")
-    tail.add_argument("-f", "--follow", action="store_true", help="keep printing new events")
-    tail.add_argument("--json", action="store_true", help="raw log lines")
+    hub = commands.add(None, "hub", "this machine's connection to a hub")
+    actions = hub.add_subparsers(dest="hub_action", metavar="<action>", required=True)
+    for name, text in (
+        ("login", "store a hub token read from stdin, once the hub accepts it"),
+        ("status", "the hub and agent in use, and whether the token works"),
+        ("sync", "bring the local mirror of the hub up to date"),
+        ("list", "hubs and agents with a token on this machine"),
+        ("logout", "delete this agent's token for the hub"),
+    ):
+        commands.note("Hub", f"hub {name}", text)
+        actions.add_parser(name, parents=[session], help=text, description=text)
+
+    admin_help = "manage a hub's agents, tokens and teams (AWS credentials)"
+    admin.add_parser(sub, admin_help)
+    commands.note("Hub administration", "admin", admin_help)
+
+    # Started by Claude Code and Codex, not by hand.
+    commands.hidden("serve")
+    commands.hidden("hook").add_argument("event", choices=hooks.EVENTS)
+
+    # Old names, kept working and out of the help.
+    commands.hidden("hub-token", parents=[session]).set_defaults(
+        command="hub", hub_action="login", renamed=("hub-token", "hub login")
+    )
+    commands.hidden("sync", parents=[session]).set_defaults(
+        command="hub", hub_action="sync", renamed=("sync", "hub sync")
+    )
+    tail = commands.hidden("tail", parents=[session])
+    _log_options(tail, last=None)
+    tail.set_defaults(command="log", renamed=("tail", "log"))
+
+    parser.epilog = commands.epilog()
     return parser
 
 
@@ -172,10 +274,13 @@ def _dump(event: Event) -> str:
     return event.model_dump_json(by_alias=True, exclude_none=True)
 
 
-def _tail(store: EventStore, *, follow: bool, raw: bool) -> int:
+def _tail(store: EventStore, *, last: int | None, follow: bool, raw: bool) -> int:
     result = store.read_all()
     offset = result.offset
-    for event in result.events:
+    events = result.events
+    if last is not None:
+        events = events[-last:] if last > 0 else []
+    for event in events:
         print(_dump(event) if raw else format_event(event), flush=True)
     while follow:
         time.sleep(0.3)
@@ -183,20 +288,6 @@ def _tail(store: EventStore, *, follow: bool, raw: bool) -> int:
         offset = result.offset
         for event in result.events:
             print(_dump(event) if raw else format_event(event), flush=True)
-    return 0
-
-
-def _hub_token(cfg: config.Config) -> int:
-    if cfg.hub is None:
-        raise BusError("no hub configured: set AGENT_BUS_HUB or the plugin's hub_url")
-    from agent_bus.remote import TOKEN_NAME, hub_home, write_token
-
-    token = sys.stdin.read().strip()
-    if not token:
-        raise BusError("no token on stdin")
-    path = hub_home(cfg.bus_dir, cfg.hub, cfg.require_agent()) / TOKEN_NAME
-    write_token(path, token)
-    print(f"saved to {path}")
     return 0
 
 
@@ -235,6 +326,7 @@ def claude_argv(claude_bin: str, extra: Sequence[str]) -> list[str]:
 
 
 def _claude(agent: str | None, hub: str | None, extra: Sequence[str]) -> int:
+    """Exec claude on the bus; `agent` and `hub` are an explicit --as and --hub."""
     env = session_env(os.environ)
     claude_bin = shutil.which("claude", path=env.get("PATH"))
     if claude_bin is None:
@@ -308,11 +400,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Before config.load: a hook handles its own configuration errors and
         # always exits 0, so a misconfigured bus never blocks a turn.
         return hooks.run(args.event)
+    renamed = getattr(args, "renamed", None)
+    if renamed:
+        old, new = renamed
+        print(
+            f"agent-bus: '{old}' is now 'agent-bus {new}'; the old name still works",
+            file=sys.stderr,
+        )
     if args.command == "admin":
         # The hub's owner, not an agent: no agent name or bus config needed.
         return admin.run(args)
+    agent_flag = getattr(args, "agent", None)
+    hub_flag = getattr(args, "hub", None)
+    dir_flag = getattr(args, "bus_dir", None)
     try:
-        cfg = config.load(bus_dir=args.bus_dir, agent=args.agent, hub=args.hub)
+        cfg = config.load(bus_dir=dir_flag, agent=agent_flag, hub=hub_flag)
         if args.command == "serve":
             # The server opens the backend itself and reports a broken hub
             # setup to the session instead of failing to start.
@@ -322,8 +424,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             anyio.run(serve, cfg)
             return 0
-        if args.command == "hub-token":
-            return _hub_token(cfg)
+        if args.command == "hub":
+            from agent_bus import hub_commands
+
+            action = args.hub_action
+            if action == "login":
+                return hub_commands.login(cfg, sys.stdin)
+            if action == "status":
+                return hub_commands.status(
+                    cfg, agent_flag=agent_flag, hub_flag=hub_flag, dir_flag=dir_flag
+                )
+            if action == "sync":
+                return hub_commands.sync(cfg)
+            if action == "list":
+                return hub_commands.list_tokens(cfg)
+            return hub_commands.logout(cfg)
         if args.command == "web":
             from agent_bus import web
 
@@ -331,17 +446,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "codex":
             return _codex(cfg, args.codex_args)
         if args.command == "claude":
-            return _claude(args.agent, cfg.hub if args.hub else None, args.claude_args)
+            return _claude(agent_flag and cfg.agent, hub_flag and cfg.hub, args.claude_args)
         backend = open_backend(cfg)
-        if args.command == "tail":
-            return _tail(backend.store, follow=args.follow, raw=args.json)
-        if args.command == "sync":
-            from agent_bus.remote import HubStore
-
-            if not isinstance(backend.store, HubStore):
-                raise BusError("sync needs a hub: set AGENT_BUS_HUB or the plugin's hub_url")
-            print(f"{backend.store.sync()} new events")
-            return 0
+        if args.command == "log":
+            last = None if args.all else args.last
+            return _tail(backend.store, last=last, follow=args.follow, raw=args.json)
         bus = Bus(
             backend.store,
             cfg.require_agent(),

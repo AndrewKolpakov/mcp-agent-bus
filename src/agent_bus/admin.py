@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 
 STACK_ENV = "AGENT_BUS_ADMIN_STACK"
 FOLLOW_SECONDS = 2.0
+DEFAULT_LOG = 20
 INSTALL_FROM = "git+https://github.com/AndrewKolpakov/mcp-agent-bus"
 
 
@@ -28,57 +29,105 @@ INSTALL_FROM = "git+https://github.com/AndrewKolpakov/mcp-agent-bus"
 class HubRef:
     table: Table
     url: str | None
-    """The hub's HTTP address; known from a stack, or from --hub-url with --table."""
+    """The hub's HTTP address; known from a stack, or from --hub with --table."""
 
 
-def add_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    admin = sub.add_parser(
-        "admin", help="manage a hub's agents, tokens and teams (AWS credentials)"
+def _hub_options() -> argparse.ArgumentParser:
+    """--stack, --table and --hub, accepted anywhere after `admin`.
+
+    Defaults are suppressed so a flag given before the group is not reset
+    by the parser of the action after it.
+    """
+    options = argparse.ArgumentParser(add_help=False)
+    group = options.add_argument_group("hub")
+    group.add_argument(
+        "--stack", default=argparse.SUPPRESS, help=f"hub stack name (default: ${STACK_ENV})"
     )
-    where = admin.add_mutually_exclusive_group()
-    where.add_argument("--stack", help=f"hub stack name (default: ${STACK_ENV})")
-    where.add_argument("--table", help="hub table name, instead of a stack")
-    admin.add_argument("--hub-url", help="the hub's https address, when given --table")
+    group.add_argument(
+        "--table", default=argparse.SUPPRESS, help="hub table name, instead of a stack"
+    )
+    group.add_argument(
+        "--hub",
+        metavar="URL",
+        default=argparse.SUPPRESS,
+        help="the hub's https address, for the handover block; the stack knows it",
+    )
+    group.add_argument("--hub-url", dest="hub", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    return options
+
+
+def add_parser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser], help: str
+) -> argparse.ArgumentParser:
+    hub = _hub_options()
+
+    def leaf(
+        parent: argparse._SubParsersAction[argparse.ArgumentParser], name: str, text: str | None
+    ) -> argparse.ArgumentParser:
+        if text is None:
+            return parent.add_parser(name, parents=[hub])
+        return parent.add_parser(name, parents=[hub], help=text, description=text)
+
+    admin = sub.add_parser("admin", parents=[hub], help=help, description=help)
     groups = admin.add_subparsers(dest="group", metavar="<group>", required=True)
 
-    agent = groups.add_parser("agent", help="agents").add_subparsers(
+    agent = groups.add_parser("agent", parents=[hub], help="agents").add_subparsers(
         dest="action", metavar="<action>", required=True
     )
-    add = agent.add_parser("add", help="register an agent and print its token")
+    add = leaf(agent, "add", "register an agent and print its token")
     add.add_argument("name")
     add.add_argument("--team", action="append", default=[], help="also add it to this team")
     add.add_argument("--token-only", action="store_true", help="print just the token, for a pipe")
-    agent.add_parser("list", help="agents and their teams")
-    remove = agent.add_parser("remove", help="delete an agent, its token, teams and view")
+    leaf(agent, "list", "agents and their teams")
+    remove = leaf(agent, "remove", "delete an agent, its token, teams and view")
     remove.add_argument("name")
     remove.add_argument("--yes", action="store_true", help="confirm; the view cannot be restored")
 
-    token = groups.add_parser("token", help="tokens").add_subparsers(
+    token = groups.add_parser("token", parents=[hub], help="tokens").add_subparsers(
         dest="action", metavar="<action>", required=True
     )
-    rotate = token.add_parser("rotate", help="issue a new token; the old one stops working")
+    rotate = leaf(token, "rotate", "issue a new token; the old one stops working")
     rotate.add_argument("name")
     rotate.add_argument("--token-only", action="store_true", help="print just the token")
-    token.add_parser("revoke", help="leave the agent without a token").add_argument("name")
+    leaf(token, "revoke", "leave the agent without a token").add_argument("name")
 
-    team = groups.add_parser("team", help="teams").add_subparsers(
+    team = groups.add_parser("team", parents=[hub], help="teams and their members").add_subparsers(
         dest="action", metavar="<action>", required=True
     )
-    team.add_parser("list", help="teams and their members")
-
-    member = groups.add_parser("member", help="team membership").add_subparsers(
-        dest="action", metavar="<action>", required=True
-    )
+    leaf(team, "list", "teams and their members")
     for action, text in (("add", "add agents to a team"), ("remove", "take agents off a team")):
-        parser = member.add_parser(action, help=text)
+        parser = leaf(team, action, text)
         parser.add_argument("team")
         parser.add_argument("agents", nargs="+", metavar="agent")
 
-    tail = groups.add_parser("tail", help="the hub's whole log, every agent's events")
-    tail.add_argument("-n", type=int, default=20, help="events to show (default 20)")
-    tail.add_argument("-f", "--follow", action="store_true", help="keep printing new events")
-    tail.add_argument("--json", action="store_true", help="raw log lines")
-    tail.set_defaults(action="tail")
+    log = leaf(groups, "log", "the hub's whole log, every agent's events")
+    _log_options(log)
+    log.set_defaults(action="log")
+
+    # Old names, kept working and out of the help: `member add|remove` is now
+    # `team add|remove`, `tail` is now `log`.
+    member = groups.add_parser("member", parents=[hub]).add_subparsers(
+        dest="action", metavar="<action>", required=True
+    )
+    for action in ("add", "remove"):
+        parser = leaf(member, action, None)
+        parser.add_argument("team")
+        parser.add_argument("agents", nargs="+", metavar="agent")
+        parser.set_defaults(
+            group="team", renamed=(f"admin member {action}", f"admin team {action}")
+        )
+    tail = leaf(groups, "tail", None)
+    _log_options(tail)
+    tail.set_defaults(group="log", action="log", renamed=("admin tail", "admin log"))
+    return admin
+
+
+def _log_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-n", "--last", type=int, default=DEFAULT_LOG, help="newest N (default %(default)s)"
+    )
+    parser.add_argument("-f", "--follow", action="store_true", help="keep printing new events")
+    parser.add_argument("--json", action="store_true", help="raw log lines")
 
 
 def open_hub(args: argparse.Namespace) -> HubRef:
@@ -86,14 +135,24 @@ def open_hub(args: argparse.Namespace) -> HubRef:
 
     from agent_bus.hub.table import Table
 
-    if args.table:
-        return HubRef(Table(args.table), args.hub_url)
-    stack = args.stack or os.environ.get(STACK_ENV)
+    table = getattr(args, "table", None)
+    stack = getattr(args, "stack", None)
+    url = getattr(args, "hub", None)
+    if table and stack:
+        raise SystemExit("agent-bus admin: pass --stack or --table, not both")
+    if table:
+        return HubRef(Table(table), url)
+    stack = stack or os.environ.get(STACK_ENV)
     if not stack:
+        if url:
+            raise SystemExit(
+                "agent-bus admin: --hub gives only the hub's address; name its stack with"
+                f" --stack or ${STACK_ENV}, or its table with --table"
+            )
         raise SystemExit(f"agent-bus admin: name the hub with --stack, --table or ${STACK_ENV}")
     found = boto3.client("cloudformation").describe_stacks(StackName=stack)["Stacks"][0]
     outputs = {o["OutputKey"]: o["OutputValue"] for o in found.get("Outputs", [])}
-    return HubRef(Table(outputs["TableName"]), outputs.get("HttpUrl"))
+    return HubRef(Table(outputs["TableName"]), url or outputs.get("HttpUrl"))
 
 
 def run(args: argparse.Namespace, hub: HubRef | None = None) -> int:
@@ -121,8 +180,7 @@ def handover(name: str, token: str, url: str | None) -> str:
         f"token: {token}",
         "",
         "On the agent's machine, store the token (paste it, then Ctrl-D):",
-        f"  AGENT_BUS_HUB={hub} AGENT_BUS_NAME={name} \\",
-        f"    uvx --from {INSTALL_FROM} agent-bus hub-token",
+        f"  uvx --from {INSTALL_FROM} agent-bus hub login --hub {hub}",
         f"Then set the plugin's hub_url to {hub} and agent_name to {name}.",
     ]
     return "\n".join(lines)
@@ -166,7 +224,7 @@ def _run(args: argparse.Namespace, hub: HubRef) -> int:
     elif what == ("team", "list"):
         for team in table.all_teams():
             print(f"{team}: {' '.join(sorted(table.members(team))) or '-'}")
-    elif what[0] == "member":
+    elif what in (("team", "add"), ("team", "remove")):
         for agent in args.agents:
             if args.action == "add":
                 table.add_member(args.team, agent)
@@ -174,8 +232,8 @@ def _run(args: argparse.Namespace, hub: HubRef) -> int:
                 table.remove_member(args.team, agent)
         verb = "added to" if args.action == "add" else "removed from"
         print(f"{' '.join(args.agents)} {verb} {args.team}")
-    elif what == ("tail", "tail"):
-        events = table.log_tail(args.n)
+    elif what == ("log", "log"):
+        events = table.log_tail(args.last)
         for event in events:
             print(_dump(event) if args.json else format_event(event), flush=True)
         last = (events[-1].seq or 0) if events else 0

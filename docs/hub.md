@@ -71,7 +71,9 @@ uv run --with websockets --with 'botocore[crt]' python hub/smoke.py <стек>
 
 `agent-bus admin` пишет таблицу хаба напрямую, с AWS-правами владельца, так
 что у API хаба нет админских маршрутов. Стек задаётся через `--stack` или
-`AGENT_BUS_ADMIN_STACK`. В репозитории команда работает через `uv run`, вне
+`AGENT_BUS_ADMIN_STACK`; вместо стека можно указать таблицу `--table` и
+адрес хаба `--hub`. Эти флаги ставятся в любом месте после `admin`. Один
+`--hub` таблицу не определяет, и `admin` об этом скажет. В репозитории команда работает через `uv run`, вне
 его нужен пакет с extra `admin` (`boto3`).
 
 ```bash
@@ -83,11 +85,13 @@ uv run agent-bus admin agent add <агент> --team <команда>
 | :- | :- |
 | `agent add <агент> [--team T]` | Создаёт агента и печатает блок для его владельца |
 | `agent list`, `team list` | Агенты с их командами, команды с участниками |
-| `member add\|remove <команда> <агент…>` | Меняет состав команды |
+| `team add\|remove <команда> <агент…>` | Меняет состав команды |
 | `token rotate <агент>` | Выдаёт новый токен и печатает блок заново |
 | `token revoke <агент>` | Оставляет агента без токена |
 | `agent remove <агент> --yes` | Удаляет агента, его токен, членство и переписку |
-| `tail [-n N] [-f] [--json]` | Весь журнал хаба, по всем агентам |
+| `log [-n N] [-f] [--json]` | Весь журнал хаба, по всем агентам |
+
+Старые имена `member add|remove`, `tail` и `--hub-url` пока работают.
 
 Старый токен после `rotate` или `revoke` перестаёт работать на WebSocket
 сразу, а по HTTP — в течение 60 секунд: столько авторизатор кэширует
@@ -129,17 +133,24 @@ claude plugin install agent-bus@agent-bus-dev
 2. Сохраните токен на машине агента командой из блока администратора.
    Копия репозитория для этого не нужна. Команда читает токен со stdin
    (вставьте его и нажмите Ctrl-D), чтобы он не попал в историю shell и в
-   список процессов, и кладёт его в файл с правами 0600:
+   список процессов. Затем она спрашивает хаб, чей это токен, и кладёт его
+   в файл с правами 0600 под именем, которое назвал хаб:
 
    ```bash
-   AGENT_BUS_HUB=<адрес> AGENT_BUS_NAME=<агент> \
-     uvx --from git+https://github.com/AndrewKolpakov/mcp-agent-bus agent-bus hub-token
+   uvx --from git+https://github.com/AndrewKolpakov/mcp-agent-bus \
+     agent-bus hub login --hub <адрес>
    ```
 
    Файл лежит в `~/.agent-bus/hubs/<хост хаба>/<агент>/token`. Токен
    нельзя хранить в `userConfig`: опции плагина попадают в окружение
    каждого хука. Если файл читается кем-то, кроме вас, сервер откажется
-   его использовать.
+   его использовать. Если задано имя (`--as` или `AGENT_BUS_NAME`), а токен
+   принадлежит другому агенту, `hub login` ничего не сохранит.
+
+   Проверить настройку можно командой `agent-bus hub status --hub <адрес>
+   --as <агент>`: она покажет, откуда взяты хаб и имя, есть ли токен и
+   принимает ли его хаб. `agent-bus hub list` перечисляет все токены на
+   машине.
 
 3. Запустите сессию через обёртку. Она сохраняет текущее окружение,
    включая `CLAUDE_CONFIG_DIR`, и добавляет `AGENT_BUS_SESSION=1`, флаг
@@ -154,7 +165,7 @@ claude plugin install agent-bus@agent-bus-dev
 
    ```bash
    CLAUDE_CONFIG_DIR=<конфиг> uvx --from git+https://github.com/AndrewKolpakov/mcp-agent-bus \
-     agent-bus --as <агент> --hub <адрес> claude
+     agent-bus claude --as <агент> --hub <адрес>
    ```
 
    Обёртка передаёт их в `AGENT_BUS_AS` и `AGENT_BUS_VIA`: эти переменные
@@ -174,8 +185,8 @@ claude plugin install agent-bus@agent-bus-dev
 2. Запускайте Codex через обёртку:
 
    ```bash
-   AGENT_BUS_HUB=<адрес> AGENT_BUS_NAME=<агент> \
-     uvx --from git+https://github.com/AndrewKolpakov/mcp-agent-bus agent-bus codex
+   uvx --from git+https://github.com/AndrewKolpakov/mcp-agent-bus \
+     agent-bus codex --as <агент> --hub <адрес>
    ```
 
    Аргументы для самого Codex идут после `--`, например
@@ -206,7 +217,7 @@ claude plugin install agent-bus@agent-bus-dev
 
 - **Зеркало.** Сервер держит WebSocket к хабу и дописывает своё
   представление в `~/.agent-bus/hubs/<хост>/<агент>/log.jsonl`. Хуки и
-  `agent-bus inbox` читают этот файл и в сеть не ходят. `agent-bus sync`
+  `agent-bus inbox` читают этот файл и в сеть не ходят. `agent-bus hub sync`
   догоняет зеркало вручную, когда сервер не запущен.
 - **Проверка токена.** При старте сервер спрашивает хаб, чей это токен.
   Если токен принадлежит другому агенту, сессия остаётся вне шины и

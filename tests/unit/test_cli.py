@@ -143,7 +143,7 @@ def test_send_thread_unknown_thread_fails(
     assert "unknown thread: NOPE" in capsys.readouterr().err
 
 
-def test_peers_and_tail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_peers_and_log(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     _run(tmp_path, "--as", "alice", "send", "--to", "bob", "hi")
     capsys.readouterr()
     assert _run(tmp_path, "--as", "alice", "peers", "--json") == 0
@@ -154,7 +154,7 @@ def test_peers_and_tail(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> N
         1,
         "offline",
     )
-    assert _run(tmp_path, "tail") == 0
+    assert _run(tmp_path, "log") == 0
     out = capsys.readouterr().out
     assert "alice -> bob [text]" in out
     assert "    hi" in out
@@ -260,3 +260,207 @@ def test_session_env_keeps_what_is_not_ours() -> None:
         {"VIRTUAL_ENV": "/elsewhere/venv", "PATH": "/a:/b", "CLAUDE_CONFIG_DIR": "/x"}
     )
     assert env == {"VIRTUAL_ENV": "/elsewhere/venv", "PATH": "/a:/b", "CLAUDE_CONFIG_DIR": "/x"}
+
+
+AGENT_BUS_ENV = (
+    "AGENT_BUS_AS",
+    "AGENT_BUS_NAME",
+    "AGENT_BUS_VIA",
+    "AGENT_BUS_HUB",
+    "AGENT_BUS_DIR",
+    "CLAUDE_PLUGIN_OPTION_AGENT_NAME",
+    "CLAUDE_PLUGIN_OPTION_HUB_URL",
+    "CLAUDE_PLUGIN_OPTION_BUS_DIR",
+)
+HUB = "https://hub.example"
+
+
+@pytest.fixture
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    for key in AGENT_BUS_ENV:
+        monkeypatch.delenv(key, raising=False)
+    return monkeypatch
+
+
+def test_session_options_go_before_or_after_the_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], clean_env: pytest.MonkeyPatch
+) -> None:
+    assert main(["send", "--bus-dir", str(tmp_path), "--as", "alice", "--to", "bob", "hi"]) == 0
+    msg_id = capsys.readouterr().out.strip()
+    assert main(["--as", "carol", "inbox", "--as", "bob", "--bus-dir", str(tmp_path)]) == 0
+    assert msg_id in capsys.readouterr().out
+
+
+def test_help_lists_commands_by_section_and_hides_internal_ones(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    out = capsys.readouterr().out
+    for heading in ("Messages:", "Sessions:", "Hub:", "Hub administration:"):
+        assert heading in out
+    assert "hub login" in out
+    for hidden in ("serve", "hook", "hub-token", "tail", "==SUPPRESS=="):
+        assert hidden not in out
+    assert "  sync " not in out
+
+
+def test_log_shows_the_newest_events_and_tail_still_shows_all(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for i in range(3):
+        _run(tmp_path, "--as", "alice", "send", "--to", "bob", f"m{i}")
+    capsys.readouterr()
+    assert _run(tmp_path, "log", "-n", "1") == 0
+    out = capsys.readouterr().out
+    assert "m2" in out
+    assert "m1" not in out
+    assert _run(tmp_path, "tail") == 0
+    done = capsys.readouterr()
+    assert all(f"m{i}" in done.out for i in range(3))
+    assert "'tail' is now 'agent-bus log'" in done.err
+
+
+def _hello(agent: str) -> object:
+    return lambda self: {"agent": agent, "ws": "", "capabilities": ["thread"]}
+
+
+def _login(monkeypatch: pytest.MonkeyPatch, token: str, *argv: str) -> int:
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO(token + "\n"))
+    return main(argv)
+
+
+def test_hub_login_takes_the_agent_name_from_the_hub(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], clean_env: pytest.MonkeyPatch
+) -> None:
+    clean_env.setattr("agent_bus.remote.HubApi.hello", _hello("alice"))
+    code = _login(clean_env, "ab_secret", "hub", "login", "--hub", HUB, "--bus-dir", str(tmp_path))
+    assert code == 0
+    path = tmp_path / "hubs" / "hub.example" / "alice" / "token"
+    assert path.read_text() == "ab_secret\n"
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert f"logged in to {HUB} as alice" in capsys.readouterr().out
+
+
+def test_hub_login_refuses_a_token_of_another_agent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], clean_env: pytest.MonkeyPatch
+) -> None:
+    clean_env.setattr("agent_bus.remote.HubApi.hello", _hello("alice"))
+    argv = ["--bus-dir", str(tmp_path), "--hub", HUB, "--as", "bob", "hub", "login"]
+    assert _login(clean_env, "ab_secret", *argv) == 1
+    assert "belongs to alice, not bob" in capsys.readouterr().err
+    assert not (tmp_path / "hubs").exists()
+    assert _login(clean_env, "", "--bus-dir", str(tmp_path), "--hub", HUB, "hub", "login") == 1
+    assert "no token on stdin" in capsys.readouterr().err
+    assert _login(clean_env, "ab_x", "--bus-dir", str(tmp_path), "hub", "login") == 1
+    assert "no hub: pass --hub" in capsys.readouterr().err
+
+
+def test_hub_token_is_an_old_name_for_hub_login(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], clean_env: pytest.MonkeyPatch
+) -> None:
+    clean_env.setattr("agent_bus.remote.HubApi.hello", _hello("alice"))
+    clean_env.setenv("AGENT_BUS_HUB", HUB)
+    clean_env.setenv("AGENT_BUS_NAME", "alice")
+    assert _login(clean_env, "ab_secret", "--bus-dir", str(tmp_path), "hub-token") == 0
+    assert "'hub-token' is now 'agent-bus hub login'" in capsys.readouterr().err
+    assert (tmp_path / "hubs" / "hub.example" / "alice" / "token").exists()
+
+
+def test_hub_status_list_and_logout(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], clean_env: pytest.MonkeyPatch
+) -> None:
+    clean_env.setattr("agent_bus.remote.HubApi.hello", _hello("alice"))
+    base = ["--bus-dir", str(tmp_path)]
+
+    assert main([*base, "--as", "alice", "hub", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "bus:    local" in out
+    assert "agent:  alice (from --as)" in out
+
+    clean_env.setenv("AGENT_BUS_HUB", HUB)
+    clean_env.setenv("AGENT_BUS_NAME", "alice")
+    assert main([*base, "hub", "status"]) == 1
+    out = capsys.readouterr().out
+    assert f"hub:    {HUB} (from AGENT_BUS_HUB)" in out
+    assert "agent:  alice (from AGENT_BUS_NAME)" in out
+    assert "token:  missing" in out
+    assert f"agent-bus hub login --hub {HUB}" in out
+
+    assert _login(clean_env, "ab_a", *base, "hub", "login") == 0
+    assert _login(clean_env, "ab_b", *base, "hub", "login", "--as", "bob") == 1
+    capsys.readouterr()
+    assert main([*base, "hub", "status"]) == 0
+    out = capsys.readouterr().out
+    assert "mirror: empty" in out
+    assert "the hub accepts the token as alice" in out
+
+    clean_env.setattr("agent_bus.remote.HubApi.hello", _hello("carol"))
+    assert main([*base, "hub", "status"]) == 1
+    assert "belongs to carol, not alice" in capsys.readouterr().out
+
+    (tmp_path / "hubs" / "other.example" / "bob").mkdir(parents=True)
+    assert main([*base, "hub", "list"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        f"* {HUB}  alice  token ok",
+        "  https://other.example  bob  token missing",
+    ]
+
+    assert main([*base, "hub", "logout"]) == 0
+    assert "deleted" in capsys.readouterr().out
+    assert not (tmp_path / "hubs" / "hub.example" / "alice" / "token").exists()
+    assert main([*base, "hub", "logout"]) == 0
+    assert "no token at" in capsys.readouterr().out
+
+
+def test_sync_is_an_old_name_for_hub_sync(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], clean_env: pytest.MonkeyPatch
+) -> None:
+    assert _run(tmp_path, "sync") == 1
+    err = capsys.readouterr().err
+    assert "'sync' is now 'agent-bus hub sync'" in err
+    assert "no hub: pass --hub" in err
+
+
+def test_claude_wrapper_takes_flags_after_the_command(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "claude-run.json"
+    fake = tmp_path / "bin" / "claude"
+    fake.parent.mkdir()
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        f"json.dump({{'argv': sys.argv[1:], 'env': dict(os.environ)}}, open({str(out)!r}, 'w'))\n"
+    )
+    fake.chmod(0o755)
+    base = {"PATH": os.pathsep.join([str(fake.parent), "/usr/bin", "/bin"]), "HOME": str(tmp_path)}
+
+    def launch(env: dict[str, str], *argv: str) -> dict[str, object]:
+        done = subprocess.run(
+            [sys.executable, "-m", "agent_bus", *argv],
+            env={**base, **env},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert done.returncode == 0, done.stderr
+        result: dict[str, object] = json.loads(out.read_text())
+        return result
+
+    run = launch({}, "claude", "--as", "zed", "--hub", HUB, "--", "-p", "hi")
+    assert run["argv"][-2:] == ["-p", "hi"]  # type: ignore[index]
+    env = run["env"]
+    assert (env["AGENT_BUS_AS"], env["AGENT_BUS_VIA"]) == ("zed", HUB)  # type: ignore[index]
+
+    # The shell's own values are left to the manifest and the hooks, as before.
+    run = launch({"AGENT_BUS_NAME": "amy", "AGENT_BUS_HUB": HUB}, "claude")
+    assert "AGENT_BUS_AS" not in run["env"]  # type: ignore[operator]
+    assert "AGENT_BUS_VIA" not in run["env"]  # type: ignore[operator]
+
+
+def test_codex_takes_session_options_after_the_command() -> None:
+    from agent_bus.cli import build_parser
+
+    args = build_parser().parse_args(["codex", "--as", "z", "--hub", HUB, "--", "-m", "x"])
+    assert (args.agent, args.hub, args.codex_args) == ("z", HUB, ["-m", "x"])
