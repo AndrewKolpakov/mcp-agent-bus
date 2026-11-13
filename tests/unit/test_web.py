@@ -154,6 +154,20 @@ def test_security_headers_on_every_response(client: Client) -> None:
         assert headers["Referrer-Policy"] == "no-referrer"
 
 
+def test_app_js_parses(client: Client, tmp_path: Path) -> None:
+    """APP_JS lives in a Python string, where an unescaped backslash escape turns into a
+    raw character; a raw newline inside a JS string literal is a syntax error and the
+    page renders blank. Node parses the served script exactly as a browser would."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    _, _, js = client.request("GET", "/app.js")
+    script = tmp_path / "app.js"
+    script.write_bytes(js)
+    result = subprocess.run([node, "--check", str(script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
 def test_static_assets_never_render_with_innerhtml_or_embed_the_token(client: Client) -> None:
     _, _, js = client.request("GET", "/app.js")
     assert b"innerHTML" not in js

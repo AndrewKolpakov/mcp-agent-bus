@@ -1444,7 +1444,7 @@ APP_JS = """\
   // remembered in localStorage, and falls back to the server's default when it is gone.
   const updateRecipients = (data) => {
     const names = Array.isArray(data.peers) ? data.peers : [];
-    const key = names.join('\n');
+    const key = names.join('\\n');
     if (key !== state.peersKey) {
       state.peersKey = key;
       composeSelect.replaceChildren(...names.map((n) => el('option', { value: n }, n)));
