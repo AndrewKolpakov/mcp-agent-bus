@@ -448,10 +448,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         return state, threads
 
     def _recipients(self) -> tuple[list[str], str | None]:
-        """Agents a new message may go to (never me), sorted, and the first as the fallback pick."""
+        """Agents a new message may go to (never me), sorted, and the default pick: the
+        configured peer when it is on the roster (where a send without ``to`` goes), else
+        the first name."""
         bus = self.server.bus
         names = sorted(p.name for p in bus.peers() if p.name != bus.me)
-        return names, (names[0] if names else None)
+        default = self.server.peer if self.server.peer in names else (names[0] if names else None)
+        return names, default
 
     def _threads(self) -> None:
         self._sync()
@@ -1452,7 +1455,8 @@ APP_JS = """\
     if (!state.newTo) {
       try { state.newTo = localStorage.getItem(toKey()) || ''; } catch (e) { state.newTo = ''; }
     }
-    if (!names.includes(state.newTo)) state.newTo = names[0] || '';
+    const fallback = names.includes(data.peer) ? data.peer : names[0];
+    if (!names.includes(state.newTo)) state.newTo = fallback || '';
     composeSelect.value = state.newTo;
     const none = names.length === 0;
     composeSelect.disabled = none;

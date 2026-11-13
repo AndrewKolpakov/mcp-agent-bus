@@ -530,6 +530,7 @@ def test_app_js_labels_the_new_message_area_with_the_peer_name(client: Client) -
     assert "el('option', { value: n }, n)" in block
     assert "localStorage" in block
     assert "names[0]" in block
+    assert "names.includes(data.peer) ? data.peer : names[0]" in block
     assert "to: state.newTo" in text
 
 
@@ -3053,7 +3054,29 @@ def test_peers_payload_excludes_the_viewer_and_is_sorted(
         data = client.get_json(path)
         assert data["peers"] == ["alpha", "nobody", "personal", "zeta"]
         assert "owner" not in data["peers"]
-        assert data["peer"] == "alpha"
+        # the configured peer (where a send without `to` goes), not the first name
+        assert data["peer"] == "personal"
+
+
+def test_peers_payload_falls_back_to_the_first_name_without_the_configured_peer(
+    serve: ServerFactory, owner_store: Store
+) -> None:
+    client = serve(peer="legion")
+    _roster(owner_store, "zeta", "alpha")
+    data = client.get_json("/api/threads")
+    assert "legion" not in data["peers"]
+    assert data["peer"] == data["peers"][0]
+
+
+def test_app_js_has_no_python_escape() -> None:
+    """APP_JS is a Python string: a backslash escape there reaches the browser as a raw
+    character. Every backslash inside it is written as ``\\\\``; this row needs no node."""
+    src = Path(web.__file__).read_text()
+    head = 'APP_JS = """\\\n'
+    start = src.index(head) + len(head)
+    literal = src[start : src.index('"""', start)]
+    bad = [line for line in literal.split("\n") if "\\" in line.replace("\\\\", "")]
+    assert bad == [], "write every backslash in APP_JS as \\\\: " + repr(bad)
 
 
 def test_send_to_a_chosen_peer(client: Client, owner_store: Store) -> None:
