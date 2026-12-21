@@ -384,7 +384,12 @@ def test_codex_gets_each_message_queued_into_its_thread(
     assert f'msg_id="{early.id}"' in queued[0][4]
     assert 'redelivery="true"' in queued[0][4]
     assert queued[1][4].endswith("\nafter\n</agent-bus-message>")
-    delivered = {e.id for e in Store(bus_dir).read_all().events if isinstance(e, DeliveredEvent)}
+    # The mark follows the queue command's exit, which the file above does not wait for.
+    delivered: set[str] = set()
+    while time.monotonic() < deadline and len(delivered) < 2:
+        events = Store(bus_dir).read_all().events
+        delivered = {e.id for e in events if isinstance(e, DeliveredEvent)}
+        time.sleep(0.05)
     assert delivered == {early.id, late.id}
 
 
