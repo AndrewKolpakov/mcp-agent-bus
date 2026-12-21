@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
@@ -663,6 +665,321 @@ def test_a_failed_background_task_stops_the_server_at_once(
     assert released == [True]
     assert "broken failed; stopping the server" in caplog.text
     assert "RuntimeError: broken loop" in caplog.text
+
+
+# --- a hub out of reach under the server's own loops ---------------------------
+
+
+class _Heard:
+    """A transcript that shows each msg_id once, as the real one does."""
+
+    def __init__(self, *msg_ids: str) -> None:
+        self.fresh = set(msg_ids)
+
+    def new_channel_ids(self) -> set[str]:
+        fresh, self.fresh = self.fresh, set()
+        return fresh
+
+
+class _Silent(_Heard):
+    """No transcript where one is looked for: the layout is not a known one."""
+
+    config_dir = Path("/nowhere")
+
+    def path(self) -> None:
+        return None
+
+    def layout_known(self) -> bool:
+        return False
+
+
+class _Unstable:
+    """The hub's `POST /events` for the server under test: up, down, slow or losing its answer."""
+
+    def __init__(self, store: HubStore, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.real = store.api.post_event
+        self.mode = "up"
+        self.tries: list[str] = []
+        monkeypatch.setattr(store.api, "post_event", self)
+
+    def __call__(self, record: dict[str, Any]) -> dict[str, Any]:
+        self.tries.append(record["id"])
+        if self.mode == "up":
+            return self.real(record)
+        if self.mode == "answer lost":
+            self.real(record)
+        if self.mode == "slow":
+            time.sleep(0.5)
+        if self.mode == "not the hub":
+            raise json.JSONDecodeError("Expecting value", "<html>", 0)
+        raise HubUnavailableError("hub unreachable: timed out")
+
+
+def _receiver(
+    client: Client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *bodies: str
+) -> tuple[Any, _Unstable, list[str]]:
+    """Bob's server, holding the channel, and the messages that wait for him."""
+    from agent_bus import server as server_module
+
+    alice, _, _ = client("alice")
+    bob, store, _ = client("bob")
+    sent = [alice.send("bob", body).id for body in bodies]
+    store.sync()
+    remote.write_token(remote.hub_home(tmp_path / "bus", URL, "bob") / remote.TOKEN_NAME, "ab_x")
+    server = _hub_server(tmp_path)
+    server.bus, server.store, server.link.store = bob, store, store
+    server.owns_channel = True
+    server.settle_seconds = 0.0
+    server.tools_listed.set()
+    monkeypatch.setattr(server_module, "POLL_SECONDS", 0.01)
+    monkeypatch.setattr(server_module, "MARK_RETRY_SECONDS", 0.05, raising=False)
+    return server, _Unstable(store, monkeypatch), sent
+
+
+def _run_for(seconds: float, *loops: Callable[[], Any]) -> None:
+    async def main() -> None:
+        with anyio.move_on_after(seconds):
+            async with anyio.create_task_group() as tg:
+                for loop in loops:
+                    tg.start_soon(loop)
+
+    anyio.run(main)
+
+
+def _until(done: Callable[[], bool], *loops: Callable[[], Any]) -> None:
+    async def main() -> None:
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tg:
+                for loop in loops:
+                    tg.start_soon(loop)
+                while not done():
+                    await anyio.sleep(0.01)
+                tg.cancel_scope.cancel()
+
+    anyio.run(main)
+
+
+def _marks(client: Client) -> list[str]:
+    """Every delivery mark the hub holds, a double one twice."""
+    _, store, _ = client("alice")
+    store.sync()
+    return [e.id for e in store.read_all().events if e.type == "delivered"]
+
+
+def test_a_confirmed_message_is_marked_once_the_hub_is_back(
+    client: Client,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # 2026-12-18: the first failed mark ended the server.
+    server, hub_post, sent = _receiver(client, tmp_path, monkeypatch, "one", "two")
+    server.transcript = _Heard(*sent)
+    server.pending.update({msg_id: time.monotonic() + 60 for msg_id in sent})
+    hub_post.mode = "down"
+    _run_for(0.3, server.confirm_loop)
+    assert _marks(client) == []
+    assert f"cannot record {sent[0]} as delivered: hub unreachable: timed out" in caplog.text
+
+    hub_post.mode = "up"
+    _until(lambda: len(_marks(client)) == 2, server.confirm_loop)
+    _run_for(0.2, server.confirm_loop)
+    assert _marks(client) == sorted(sent)
+
+
+def test_a_mark_whose_answer_was_lost_is_not_made_twice(
+    client: Client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, hub_post, sent = _receiver(client, tmp_path, monkeypatch, "hello")
+    server.transcript = _Heard(*sent)
+    server.pending[sent[0]] = time.monotonic() + 60
+    hub_post.mode = "answer lost"
+    _until(lambda: bool(hub_post.tries), server.confirm_loop)
+    hub_post.mode = "up"
+    _run_for(0.3, server.confirm_loop)
+    assert _marks(client) == sent
+
+
+def test_a_failed_mark_waits_before_the_next_try_and_leaves_the_tools_free(
+    client: Client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_bus import server as server_module
+
+    server, hub_post, sent = _receiver(client, tmp_path, monkeypatch, "one", "two")
+    monkeypatch.setattr(server_module, "MARK_RETRY_SECONDS", 60.0, raising=False)
+    server.transcript = _Heard(*sent)
+    server.pending.update({msg_id: time.monotonic() + 60 for msg_id in sent})
+    hub_post.mode = "slow"
+    gaps: list[float] = []
+
+    async def tools() -> None:
+        while True:
+            before = time.monotonic()
+            await anyio.sleep(0.01)
+            gaps.append(time.monotonic() - before)
+
+    _run_for(1.0, server.confirm_loop, tools)
+    assert hub_post.tries == [min(sent)]
+    assert max(gaps) < 0.4
+
+
+def test_one_refused_mark_does_not_hold_back_the_others(
+    client: Client,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, _, sent = _receiver(client, tmp_path, monkeypatch, "hello")
+    unknown = "0" * 26  # sorts first, and the hub has no such message
+    server.transcript = _Heard(unknown, *sent)
+    server.pending.update({msg_id: time.monotonic() + 60 for msg_id in (unknown, *sent)})
+    _until(lambda: _marks(client) == sent, server.confirm_loop)
+    assert f"cannot record {unknown} as delivered: unknown message id" in caplog.text
+
+
+def test_an_answer_that_is_not_the_hubs_does_not_end_the_loop(
+    client: Client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, hub_post, sent = _receiver(client, tmp_path, monkeypatch, "hello")
+    server.transcript = _Heard(*sent)
+    server.pending[sent[0]] = time.monotonic() + 60
+    hub_post.mode = "not the hub"
+    _run_for(0.2, server.confirm_loop)
+    hub_post.mode = "up"
+    _until(lambda: _marks(client) == sent, server.confirm_loop)
+
+
+def test_an_unconfirmable_message_is_marked_once_the_hub_is_back(
+    client: Client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, hub_post, sent = _receiver(client, tmp_path, monkeypatch, "hello")
+    server.transcript = _Silent()
+    server.pending[sent[0]] = time.monotonic()
+    hub_post.mode = "down"
+    _run_for(0.2, server.confirm_loop)
+    hub_post.mode = "up"
+    _until(lambda: _marks(client) == sent, server.confirm_loop)
+
+
+@pytest.mark.parametrize("channel", ["claude", "codex"])
+def test_a_push_survives_a_hub_out_of_reach(
+    client: Client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, channel: str
+) -> None:
+    """A session with no transcript, and Codex: both mark right after the push."""
+    server, hub_post, sent = _receiver(client, tmp_path, monkeypatch, "one", "two")
+    pushed: list[str] = []
+    if channel == "codex":
+        server.cfg = dataclasses.replace(server.cfg, channel="codex")
+        server.codex_thread = "thread-1"
+
+        async def run_process(argv: list[str], *, check: bool) -> Any:
+            pushed.append(argv[-1])
+            return SimpleNamespace(returncode=0, stderr=b"")
+
+        monkeypatch.setattr(anyio, "run_process", run_process)
+
+    class Write:
+        async def send(self, message: Any) -> None:
+            pushed.append(message.message.root.params["meta"]["msg_id"])
+
+    initialized = anyio.Event()
+    initialized.set()
+
+    async def watch() -> None:
+        await server.watch(Write(), initialized)
+
+    hub_post.mode = "down"
+    _run_for(0.4, watch, server.confirm_loop)
+    assert len(pushed) == 2
+    hub_post.mode = "up"
+    _until(lambda: len(_marks(client)) == 2, server.confirm_loop)
+    assert _marks(client) == sorted(sent)
+
+
+@pytest.mark.parametrize("mode", ["down", "up"])
+def test_a_received_message_is_not_pushed_again_when_the_channel_comes_back(
+    client: Client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """While its mark waits ("down"), and while the mirror has not seen the mark yet ("up")."""
+    server, hub_post, sent = _receiver(client, tmp_path, monkeypatch, "hello")
+    server.transcript = _Heard(*sent)
+    server.pending[sent[0]] = time.monotonic() + 60
+    hub_post.mode = mode
+    _until(lambda: not server.pending and bool(hub_post.tries), server.confirm_loop)
+    assert sent[0] not in server.bus.state().delivered
+    pushed: list[Any] = []
+
+    class Write:
+        async def send(self, message: Any) -> None:
+            pushed.append(message)
+
+    initialized = anyio.Event()
+    initialized.set()
+
+    async def watch() -> None:
+        await server.watch(Write(), initialized)
+
+    _run_for(0.2, watch)
+    assert pushed == []
+
+
+def test_a_channel_lost_and_taken_within_one_poll_still_replays_what_was_lost(
+    client: Client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, _, sent = _receiver(client, tmp_path, monkeypatch, "hello")
+    server.transcript = _Heard()
+    monkeypatch.setattr(server.registry, "claim", lambda *_: True)
+    pushed: list[str] = []
+
+    class Write:
+        async def send(self, message: Any) -> None:
+            pushed.append(message.message.root.params["meta"]["msg_id"])
+
+    initialized = anyio.Event()
+    initialized.set()
+
+    async def watch() -> None:
+        await server.watch(Write(), initialized)
+
+    async def lose_and_take() -> None:
+        while not pushed:
+            await anyio.sleep(0.01)
+        await anyio.sleep(0.03)
+        server.pending.clear()  # the push never reached the conversation
+        server.owns_channel = False
+        server.tend_channel()
+
+    _until(lambda: len(pushed) == 2, watch, lose_and_take)
+    assert pushed == [sent[0], sent[0]]
+
+
+def test_the_channel_loop_survives_a_hub_out_of_reach(
+    client: Client,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server, _, _ = _receiver(client, tmp_path, monkeypatch)
+    api = server.registry.api
+    server.registry.connection = "c1"
+
+    def down(*_: Any) -> Any:
+        raise HubUnavailableError("hub unreachable: timed out")
+
+    monkeypatch.setattr(api, "put_session", down)
+
+    async def beat() -> None:
+        await server.channel_loop(0.01)
+
+    _run_for(0.1, beat)
+    assert server.owns_channel is True
+    server.owns_channel = False
+    _run_for(0.1, beat)
+    assert server.owns_channel is False
+    assert "cannot refresh the channel claim" in caplog.text
+    assert "cannot claim the channel" in caplog.text
+    monkeypatch.setattr(api, "put_session", lambda *_: True)
+    _until(lambda: bool(server.owns_channel), beat)
 
 
 def _fast_sleep(real: Callable[[float], Any]) -> Callable[[float], Any]:
