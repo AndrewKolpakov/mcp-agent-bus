@@ -163,6 +163,48 @@ the hub URL.
   results (the page says when there are more). Clicking a result opens its thread at
   that message; Esc or an empty box returns to the thread list.
 
+### Dictation
+
+The 🎤 button under a text box types what you say. Without the `voice` extra it is Chrome's
+own recognizer (audio goes to Google, one language at a time). With it, recognition is
+local and the text is corrected by Claude Code:
+
+```bash
+uv run --extra voice agent-bus --as owner web
+```
+
+- [GigaAM-v4](https://github.com/salute-developers/GigaAM) (Russian and English) recognizes
+  on this machine; the audio never leaves it. The first use downloads the model (486 MB) and
+  prepares it (another 1 GB in `~/.cache/agent-bus/voice`); the page shows the progress and
+  keeps what you say meanwhile.
+- The draft grows while you speak. After a pause the phrase goes to one long-lived
+  `claude -p` (Haiku, no tools, plugins or hooks), which fixes terms, names and punctuation.
+  It uses the Claude Code login of the environment (`CLAUDE_CONFIG_DIR` as usual) and counts
+  against its limits. It gets the draft, the text before it, the glossary and the last 12
+  messages of the thread, or with the chosen recipient for a new message.
+- A correction that lost or added words is refused and the draft stays; so it does when
+  `claude` is missing or fails, and the page says why. A word replaced by a different one,
+  or a glossary name by another name, is put back; the rest of the correction is kept.
+- `glossary.txt` in the bus directory (`~/.agent-bus` by default) lists your names and terms,
+  one per line: the spelling, then optionally `:` and how it may sound or a note. Put
+  surnames in the nominative; a change applies from the next phrase. A Latin spelling
+  replaces what sounds like it at once, in the draft, and Claude may not change it; Russian
+  names are left to Claude, which puts them in the right case.
+
+  ```
+  Codex: кодекс
+  worktree: ворктри
+  Левченко: фамилия не склоняется
+  ```
+- Your own edits are kept: a phrase you have touched is not replaced any more. Sending
+  while you speak sends the text as shown.
+- To see what was recognized and why a correction was refused, start the server with
+  `AGENT_BUS_VOICE_LOG=<file>`: JSON lines with what was recognized, Claude's answer and the
+  reason. `AGENT_BUS_VOICE_LOG_AUDIO=1` beside it also keeps the sound of each phrase as a
+  WAV file in `<file name>-audio/` next to the log (about 2 MB a minute). Both are off by
+  default, hold everything you dictate and are never cleaned up: delete them when done.
+- Both processes start with the first 🎤 and stop after 10 minutes without dictation.
+
 ## Разработка
 
 ```bash

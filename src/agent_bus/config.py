@@ -55,6 +55,10 @@ class Config:
     """The hub's https address, or None for the local bus."""
     channel: Channel = "claude"
     """How messages reach the session; see the module docstring."""
+    voice_log: Path | None = None
+    """Where `agent-bus web` records dictated phrases (AGENT_BUS_VOICE_LOG); None: nowhere."""
+    voice_log_audio: bool = False
+    """Whether the log also keeps the sound of each phrase (AGENT_BUS_VOICE_LOG_AUDIO=1)."""
 
     def require_agent(self) -> str:
         if self.agent is None:
@@ -100,6 +104,10 @@ def load(
     raw_limit = _pick(env, "AGENT_BUS_RATE_LIMIT", "CLAUDE_PLUGIN_OPTION_RATE_LIMIT")
     raw_window = _pick(env, "AGENT_BUS_RATE_WINDOW", "CLAUDE_PLUGIN_OPTION_RATE_WINDOW_SECONDS")
     raw_hub = hub or _pick(env, *HUB_KEYS)
+    raw_voice_log = _pick(env, "AGENT_BUS_VOICE_LOG")
+    voice_log_audio = _pick(env, "AGENT_BUS_VOICE_LOG_AUDIO") == "1"
+    if voice_log_audio and raw_voice_log is None:
+        raise ValueError("AGENT_BUS_VOICE_LOG_AUDIO needs AGENT_BUS_VOICE_LOG=<file>")
     raw_channel = (_pick(env, "AGENT_BUS_CHANNEL") or "1").lower()
     if raw_channel not in CHANNELS:
         raise ValueError(f"AGENT_BUS_CHANNEL must be 1, 0 or codex, got {raw_channel!r}")
@@ -122,4 +130,6 @@ def load(
         on_bus=env.get(SESSION_OPT_IN, "").strip() == "1",
         hub=hub,
         channel=CHANNELS[raw_channel],
+        voice_log=Path(raw_voice_log).expanduser() if raw_voice_log else None,
+        voice_log_audio=voice_log_audio,
     )

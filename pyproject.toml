@@ -22,6 +22,13 @@ dependencies = [
 # `agent-bus admin` writes a hub's table with the owner's AWS credentials.
 # crt: credentials from `aws login` need it.
 admin = ["boto3[crt]>=1.40"]
+# Local dictation in `agent-bus web` (voice.py). GigaAM is not on PyPI, and its
+# ONNX export needs torch.jit.trace, which later torch releases dropped.
+voice = [
+    "gigaam @ git+https://github.com/salute-developers/GigaAM@323ca6982c2238f9a7dd728e769dce09e1bcb908",
+    "torch==2.8.*",
+    "torchaudio==2.8.*",
+]
 
 [project.scripts]
 agent-bus = "agent_bus.cli:main"
@@ -61,6 +68,8 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PTH", "N", "C4", "PT"]
 [tool.ruff.lint.per-file-ignores]
 # The web tests quote Russian answer options ("(а)", "(б)") on purpose.
 "tests/unit/test_web.py" = ["RUF001"]
+"src/agent_bus/voice.py" = ["RUF001"]
+"tests/unit/test_voice.py" = ["RUF001"]
 
 [tool.mypy]
 python_version = "3.12"
@@ -68,6 +77,11 @@ strict = true
 files = ["src", "tests"]
 warn_unreachable = true
 plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# The `voice` extra is not installed for development.
+module = ["gigaam.*", "numpy.*"]
+ignore_missing_imports = true
 
 [tool.pydantic-mypy]
 init_forbid_extra = true
