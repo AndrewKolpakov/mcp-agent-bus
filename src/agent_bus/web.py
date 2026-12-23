@@ -616,6 +616,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                         "to": m.to,
                         "time": m.ts.isoformat(),
                         "body": m.body,
+                        "html": viewer.render_markdown(m.body, breaks=True),
                         "reply_to": m.reply_to,
                         "attachments": [a.name for a in m.attachments or ()],
                         "mine": m.sender == me,
@@ -854,7 +855,29 @@ h1 { font-size: 1.2rem; margin: 0 0 .5rem; }
 .card { background: #fff; border: 1px solid #d8d8d4; border-radius: 6px; padding: .6rem .8rem;
   margin-bottom: .7rem; }
 .meta { color: #555; font-size: .85rem; margin-bottom: .3rem; }
-.body { white-space: pre-wrap; word-break: break-word; }
+.body { overflow-wrap: break-word; }
+.body > :first-child { margin-top: 0; }
+.body > :last-child { margin-bottom: 0; }
+.body p, .body ul, .body ol, .body pre, .body blockquote, .body table { margin: 0 0 .5rem; }
+.body h1, .body h2, .body h3, .body h4, .body h5, .body h6 { font-size: 1rem; line-height: 1.3;
+  margin: .8rem 0 .3rem; }
+.body h1 { font-size: 1.2rem; }
+.body h2 { font-size: 1.1rem; }
+.body ul, .body ol { padding-left: 1.5rem; }
+.body li > ul, .body li > ol { margin: 0; }
+.body code, .body pre { font: .87em/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.body code { background: rgba(0, 0, 0, .07); padding: .1em .3em; border-radius: 4px; }
+.body pre { background: rgba(0, 0, 0, .06); padding: .5rem .7rem; border-radius: 6px;
+  overflow-x: auto; }
+.body pre code { background: none; padding: 0; font-size: 1em; }
+.body blockquote { padding-left: .7rem; color: #555; border-left: 3px solid #b8b8b2; }
+.body table { border-collapse: collapse; display: block; overflow-x: auto; }
+.body th, .body td { border: 1px solid #c8c8c2; padding: .2rem .5rem; text-align: left; }
+.body th { background: rgba(0, 0, 0, .05); }
+.body .al-center { text-align: center; }
+.body .al-right { text-align: right; }
+.body hr { border: 0; border-top: 1px solid #c8c8c2; margin: .7rem 0; }
+.body a { color: #1d4ed8; }
 .compose-label select { font: inherit; max-width: 60%; min-width: 0; }
 .row { display: flex; gap: .5rem; margin-top: .5rem; align-items: flex-start; }
 .panes { display: flex; gap: .8rem; align-items: stretch; flex: 1 1 auto; min-height: 0; }
@@ -1725,10 +1748,19 @@ APP_JS = """\
     return (t.getFullYear() === now.getFullYear() ? dm : dm + '.' + t.getFullYear()) + ' ' + hm;
   };
 
+  // A message's Markdown, rendered by the server: every character of the body is escaped
+  // there and only the renderer's own tags are sent. It is parsed in a document of its own,
+  // where nothing runs or loads. A link opens in a new tab, so it never replaces this page.
+  const bodyOf = (m) => {
+    const parsed = new DOMParser().parseFromString(m.html, 'text/html');
+    for (const a of parsed.querySelectorAll('a')) a.target = '_blank';
+    return el('div', { class: 'body' }, ...parsed.body.childNodes);
+  };
+
   const message = (m) => {
     const node = el('div', { class: 'msg' + (m.mine ? ' mine' : '') });
     node.dataset.msgId = m.id;
-    const bubble = el('div', { class: 'bubble' }, el('div', { class: 'body' }, m.body));
+    const bubble = el('div', { class: 'bubble' }, bodyOf(m));
     if (m.attachments.length) {
       // Each name opens the file rendered in its own tab, chosen by its position.
       const files = el('div', { class: 'meta attachments' }, 'attachments: ');

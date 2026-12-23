@@ -34,6 +34,20 @@ def test_paragraphs_split_on_blank_lines_and_hard_breaks() -> None:
     assert md("one  \ntwo\\\nthree") == "<p>one<br>\ntwo<br>\nthree</p>\n"
 
 
+def test_breaks_keeps_every_line_break_of_a_paragraph_and_nothing_else() -> None:
+    def chat(text: str) -> str:
+        return render_markdown(text, breaks=True)
+
+    assert chat("a\nb \nc  \nd\\\ne\n\nf") == ("<p>a<br>\nb <br>\nc<br>\nd<br>\ne</p>\n<p>f</p>\n")
+    assert chat("- one\n  more\n- two") == (
+        "<ul>\n<li>one<br>\nmore\n</li>\n<li>two\n</li>\n</ul>\n"
+    )
+    assert chat("> a\n> b") == "<blockquote>\n<p>a<br>\nb</p>\n</blockquote>\n"
+    # code keeps its own newlines; blocks get no break between them
+    assert chat("```\na\nb\n```") == "<pre><code>a\nb\n</code></pre>\n"
+    assert "<br>" not in chat("# h\ntext\n- a\n- b\n\n| a |\n|---|\n| 1 |")
+
+
 def test_emphasis_bold_strike_and_intraword_underscores() -> None:
     out = md("**b** __s__ *i* _e_ ~~d~~ ***bi*** snake_case_name 2*3*4")
     assert "<strong>b</strong>" in out
@@ -214,8 +228,9 @@ INJECTIONS = [
         "1. a\n   - {p}",
     ],
 )
-def test_raw_html_anywhere_comes_out_as_text(template: str, payload: str) -> None:
-    out = md(template.format(p=payload))
+@pytest.mark.parametrize("breaks", [False, True])
+def test_raw_html_anywhere_comes_out_as_text(template: str, payload: str, breaks: bool) -> None:
+    out = render_markdown(template.format(p=payload), breaks=breaks)
     assert payload not in out
     tags = set(re.findall(r"</?([a-z0-9]+)", out))
     allowed = {"p", "h1", "ul", "ol", "li", "blockquote", "table", "thead", "tbody", "tr"}
@@ -252,12 +267,14 @@ def test_deep_nesting_stops_recursing() -> None:
         "|" * 100_000 + "\n" + "-|" * 50_000,
         "- " * 50_000,
         "~~a " * 50_000,
+        "a" + " " * 200_000 + "b",
     ],
     ids=lambda text: f"{text[:6]!r}x{len(text)}",
 )
-def test_pathological_input_renders_in_linear_time(text: str) -> None:
+@pytest.mark.parametrize("breaks", [False, True])
+def test_pathological_input_renders_in_linear_time(text: str, breaks: bool) -> None:
     started = time.monotonic()
-    md(text)
+    render_markdown(text, breaks=breaks)
     assert time.monotonic() - started < 3
 
 
