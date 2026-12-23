@@ -23,6 +23,7 @@ from agent_bus.bus import Bus
 from agent_bus.models import MessageEvent
 from agent_bus.remote import HubStore
 from agent_bus.store import Store
+from agent_bus.voice import NotReadyError, Polisher, Recognizer, Voice, VoiceError
 from agent_bus.web import READ_SHOWN, WebServer, make_server
 
 
@@ -1739,7 +1740,7 @@ _VOICE_PRELUDE = r"""
 const SECTION = __SECTION__;
 const S = new Function(
   SECTION + "\nreturn {VOICE_LANGS, VOICE_NOTE, voiceRecognizer, voiceLangOf, voiceMerge,"
-  + " voiceStopAll, voiceStopIn, voiceSettle, micFor};"
+  + " voiceStopAll, voiceStopIn, voiceSettle, micFor, localMicFor, voiceSplitter, voicePcm};"
 )();
 const ALL = [];
 class Ev { constructor(type, init) { this.type = type; Object.assign(this, init || {}); } }
@@ -1754,6 +1755,9 @@ class El {
   contains(n) { return n === this || this.children.some((c) => c.contains && c.contains(n)); }
   appendChild(c) { this.children.push(c); return c; }
   addEventListener(t, f) { (this.listeners[t] = this.listeners[t] || []).push(f); }
+  removeEventListener(t, f) {
+    this.listeners[t] = (this.listeners[t] || []).filter((g) => g !== f);
+  }
   dispatchEvent(ev) {
     this.events.push(ev.type);
     (this.listeners[ev.type] || []).slice().forEach((f) => f(ev));
@@ -3132,3 +3136,428 @@ def test_a_send_with_to_needs_the_csrf_token_and_the_own_host(
     assert client.request("POST", "/api/send", payload, csrf=None)[0] == 403
     assert client.request("POST", "/api/send", payload, host="evil.example")[0] == 403
     assert Bus(owner_store, "personal", rate_limit=1000).inbox() == []
+
+
+# --- local dictation ---------------------------------------------------------
+
+_LOCAL_PRELUDE = r"""
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
+const tone = (level) => new Float32Array(320).map((_, i) => (i % 2 ? level : -level));
+// A server under the test's control: each request waits for answer(...) or refuse(...).
+function mkLocal(field, where) {
+  const calls = [];
+  const post = (path, body) => {
+    if (path === '/api/voice/start') return Promise.resolve({});
+    return new Promise((ok, no) => {
+      calls.push({ path, body, answer: ok, refuse: (m) => no(new Error(m)), open: true });
+    });
+  };
+  const m = { closed: 0 };
+  const win = mkWin({ setTimeout: (f) => setTimeout(f, 0) });
+  const box = S.localMicFor(field, {
+    win, doc: { createElement: (t) => new El(t) }, post, where: () => where || { thread: 'T' },
+    microphone: (onFrame) => { m.frame = onFrame; return Promise.resolve(() => { m.closed++; }); },
+  });
+  const say = (level, frames) => { for (let i = 0; i < frames; i++) m.frame(tone(level)); };
+  const reply = async (kind, value) => {
+    const c = calls.find((x) => x.open && x.path.includes(kind));
+    if (!c) throw new Error('no open ' + kind + ' call');
+    c.open = false;
+    if (typeof value === 'string') c.answer({ text: value });
+    else if (value.refuse) c.refuse(value.refuse);
+    else c.answer(value);
+    await settle();
+    return c;
+  };
+  // Answers the drafts still under way and then the finished phrase, all with one text.
+  const recognized = async (text) => {
+    while (calls.some((x) => x.open && x.path.includes('transcribe'))) {
+      await reply('transcribe', text);
+      if (calls.some((x) => x.open && x.path.includes('polish') && x.body.text === text)) break;
+    }
+  };
+  return { box, calls, m, say, reply, recognized, ...parts(box) };
+}
+"""
+
+
+def _local_run(client: Client, tmp_path: Path, body: str) -> Any:
+    wrapped = f"(async () => {{{body}\nconsole.log(JSON.stringify(out));}})();"
+    node = shutil.which("node")
+    assert node, "node is required on PATH for the voice behaviour tests"
+    prelude = _VOICE_PRELUDE.replace("__SECTION__", json.dumps(_voice_section(client)))
+    path = tmp_path / "local_probe.js"
+    path.write_text(prelude + _LOCAL_PRELUDE + wrapped, encoding="utf-8")
+    proc = subprocess.run(
+        [node, str(path)], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout)
+
+
+def test_splitter_cuts_at_pauses_and_keeps_every_loud_frame(client: Client, tmp_path: Path) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const run = (plan) => {
+  const s = S.voiceSplitter(); const got = [];
+  const loud = (p) => p.filter((f) => Math.abs(f[0]) > 0.01).length;
+  for (const [level, n] of plan) for (let i = 0; i < n; i++) {
+    const p = s.push(tone(level)); if (p) got.push([p.length, loud(p)]);
+  }
+  const rest = s.rest();
+  return { got, rest: rest && [rest.length, loud(rest)] };
+};
+out = {
+  two: run([[0.001, 100], [0.05, 50], [0.001, 60], [0.05, 30], [0.001, 10]]),
+  short: run([[0.001, 50], [0.05, 20], [0.001, 15], [0.05, 20], [0.001, 60]]),
+  silence: run([[0.001, 500]]),
+  hum: run([[0.0005, 10], [0.015, 600]]),
+  click: run([[0.001, 50], [0.3, 1], [0.001, 100]]),
+  noisy: run([[0.015, 100], [0.08, 60], [0.015, 60], [0.08, 30], [0.015, 60]]),
+  long: run([[0.001, 50], ...Array.from({ length: 145 }, () => [[0.05, 9], [0.012, 1]]).flat(),
+    [0.001, 60]]),
+};
+""",
+    )
+    assert out["two"]["got"] == [[30 + 50 + 50, 50]]
+    assert out["two"]["rest"][1] == 30
+    assert [loud for _, loud in out["short"]["got"]] == [40]
+    assert out["hum"] == {"got": [], "rest": None}
+    assert out["silence"] == {"got": [], "rest": None}
+    assert out["click"] == {"got": [], "rest": None}
+    # Loud room, as Chrome's gain makes it: still two phrases, not one endless one.
+    assert [size for size, _ in out["noisy"]["got"]] == [30 + 60 + 50, 10 + 30 + 50]
+    assert len(out["long"]["got"]) == 2
+    assert sum(loud for _, loud in out["long"]["got"]) == 1450
+    assert max(size for size, _ in out["long"]["got"]) <= 1000
+
+
+def test_pcm_is_little_endian_16_bit_and_clipped(client: Client, tmp_path: Path) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const frames = [new Float32Array([0, 1]), new Float32Array([-2])];
+out = [...new Uint8Array(S.voicePcm(frames))];
+""",
+    )
+    assert out == [0, 0, 0xFF, 0x7F, 0x01, 0x80]
+
+
+def test_local_draft_grows_then_the_correction_replaces_it(client: Client, tmp_path: Path) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const f = mkField('Привет.  конец', 8);
+const t = mkLocal(f);
+const seen = [];
+t.mic.click(); await settle();
+t.say(0.001, 20); t.say(0.05, 40); await settle();
+await t.reply('transcribe', 'прогони'); seen.push(f.value);
+t.say(0.05, 40); await settle();
+await t.reply('transcribe', 'прогони пай'); seen.push(f.value);
+t.say(0.001, 60); await settle();
+await t.recognized('Прогони пайтест.'); seen.push(f.value);
+const polish = await t.reply('polish', 'Прогони pytest.'); seen.push(f.value);
+t.mic.click(); await settle();
+const finals = t.calls.filter((c) => c.path.endsWith('?final=1')).length;
+out = { seen, finals, body: polish.body, note: t.note.textContent, cls: t.mic.className,
+  closed: t.m.closed, caret: f.selectionStart, inputs: (f.listeners.input || []).length };
+""",
+    )
+    assert out["seen"] == [
+        "Привет. прогони конец",
+        "Привет. прогони пай конец",
+        "Привет. Прогони пайтест. конец",
+        "Привет. Прогони pytest. конец",
+    ]
+    assert out["body"] == {"text": "Прогони пайтест.", "before": "Привет. ", "thread": "T"}
+    assert out["finals"] == 1
+    assert out["caret"] == len("Привет. Прогони pytest.")
+    assert (out["note"], out["cls"], out["closed"], out["inputs"]) == ("", "mic", 1, 0)
+
+
+def test_local_phrases_keep_their_order_when_corrections_come_late(
+    client: Client, tmp_path: Path
+) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const f = mkField('', 0);
+const t = mkLocal(f, { to: 'personal' });
+t.mic.click(); await settle();
+t.say(0.001, 20); t.say(0.05, 20); t.say(0.001, 60);
+t.say(0.05, 20); await settle();
+await t.recognized('Раз.');
+t.mic.click(); await settle();
+await t.recognized('Два.');
+const seen = [f.value, t.note.textContent];
+const first = await t.reply('polish', 'Раз раз.');
+await t.reply('polish', { refuse: 'правка изменила слова' });
+out = { seen, end: f.value, to: first.body.to, note: t.note.textContent };
+""",
+    )
+    assert out["seen"] == ["Раз. Два.", "Правлю…"]
+    assert out["end"] == "Раз раз. Два."
+    assert out["to"] == "personal"
+    assert out["note"] == "Оставлен черновик: правка изменила слова"
+
+
+_TWO_PIECES = r"""
+// Two pieces with `quiet` frames between them; `joined` is what both together sound like.
+const two = async (quiet, joined, edit) => {
+  const f = mkField('', 0);
+  const t = mkLocal(f);
+  t.mic.click(); await settle();
+  t.say(0.001, 40); t.say(0.05, 20); t.say(0.001, 50); await settle();
+  await t.recognized('Алерты на');
+  if (edit) { f.value = edit(f.value); fire(f, 'input'); }
+  t.say(0.001, quiet - 50); t.say(0.05, 20); await settle();
+  t.mic.click(); await settle();
+  await t.reply('transcribe', 'Продакшене.');
+  const more = t.calls.find((x) => x.open && x.path.includes('transcribe'));
+  if (more) await t.reply('transcribe', joined);
+  const drafts = f.value;
+  await t.reply('polish', 'Поздняя правка');
+  const late = f.value;
+  const body = (await t.reply('polish', 'Правка.')).body;
+  return { frames: more ? more.body.byteLength / 640 : 0, drafts, late, end: f.value, body,
+    note: t.note.textContent };
+};
+"""
+
+
+def test_local_joins_a_sentence_cut_by_a_pause(client: Client, tmp_path: Path) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        _TWO_PIECES
+        + r"""
+out = {
+  joined: await two(80, 'Алерты на продакшене.'),
+  lost: await two(80, 'Продакшене.'),
+  far: await two(200, 'Алерты на продакшене.'),
+  typed: await two(80, 'Алерты на продакшене.', (v) => v + ' все'),
+};
+""",
+    )
+    joined = out["joined"]
+    assert joined["drafts"] == joined["late"] == "Алерты на продакшене."
+    assert joined["end"] == "Правка."
+    assert joined["body"] == {"text": "Алерты на продакшене.", "before": "", "thread": "T"}
+    assert joined["note"] == ""
+    assert joined["frames"] == 30 + 20 + 50 + 30 + 20
+    for case in ("lost", "far"):
+        assert out[case]["drafts"] == "Алерты на Продакшене."
+        assert out[case]["end"] == "Поздняя правка Правка."
+    assert out["far"]["frames"] == out["typed"]["frames"] == 0
+    assert "все" in out["typed"]["end"]
+
+
+def test_local_joins_three_pieces(client: Client, tmp_path: Path) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const f = mkField('Итак: ', 6);
+const t = mkLocal(f);
+t.mic.click(); await settle();
+const sizes = [];
+t.say(0.001, 40);
+for (const [one, all] of [['Раз', ''], ['Два', 'Раз два'], ['Три', 'Раз два три']]) {
+  t.say(0.05, 20); t.say(0.001, 50); await settle();
+  // A draft may be under way before the finished phrase.
+  while (!(await t.reply('transcribe', one)).path.endsWith('final=1')) { /* next */ }
+  if (all) sizes.push((await t.reply('transcribe', all)).body.byteLength / 640);
+  t.say(0.001, 10);
+}
+t.mic.click(); await settle();
+const drafts = f.value;
+for (const text of ['а', 'б', 'Раз, два, три.']) await t.reply('polish', text);
+out = { drafts, end: f.value, sizes, note: t.note.textContent };
+""",
+    )
+    assert out["drafts"] == "Итак: Раз два три"
+    assert out["end"] == "Итак: Раз, два, три."
+    assert out["sizes"] == [100 + 80, 100 + 80 + 80]
+    assert out["note"] == ""
+
+
+def test_local_never_overwrites_what_the_user_typed(client: Client, tmp_path: Path) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const run = async (edit) => {
+  const f = mkField('', 0);
+  const t = mkLocal(f);
+  t.mic.click(); await settle();
+  t.say(0.001, 20); t.say(0.05, 20); await settle();
+  t.mic.click(); await settle();
+  await t.recognized('пайтест упал');
+  f.value = edit(f.value); fire(f, 'input');
+  await t.reply('polish', 'pytest упал');
+  return f.value;
+};
+out = {
+  after: await run((v) => v + ' вчера'),
+  before: await run((v) => 'Вот: ' + v),
+  inside: await run((v) => v.replace('упал', 'сломался')),
+};
+""",
+    )
+    assert out == {
+        "after": "pytest упал вчера",
+        "before": "Вот: pytest упал",
+        "inside": "пайтест сломался",
+    }
+
+
+def test_local_sends_the_same_sound_again_while_the_model_loads(
+    client: Client, tmp_path: Path
+) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const f = mkField('', 0);
+const t = mkLocal(f);
+t.mic.click(); await settle();
+t.say(0.001, 20); t.say(0.05, 20); await settle();
+t.mic.click(); await settle();
+const a = await t.reply('transcribe', { pending: 'загрузка модели: 40%' });
+const note = t.note.textContent;
+const b = await t.reply('transcribe', 'готово');
+out = { note, same: a.body.byteLength === b.body.byteLength, value: f.value };
+""",
+    )
+    assert out == {"note": "Жду модель (загрузка модели: 40%)", "same": True, "value": "готово"}
+
+
+def test_local_settle_keeps_the_draft_and_ignores_late_answers(
+    client: Client, tmp_path: Path
+) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const f = mkField('', 0);
+const t = mkLocal(f);
+t.mic.click(); await settle();
+t.say(0.001, 20); t.say(0.05, 40); await settle();
+await t.reply('transcribe', 'черновик');
+t.say(0.05, 40); await settle();
+S.voiceSettle(f);
+const kept = f.value;
+f.value = '';
+await t.reply('transcribe', 'поздно');
+out = { kept, value: f.value, closed: t.m.closed, cls: t.mic.className };
+""",
+    )
+    assert out == {"kept": "черновик", "value": "", "closed": 1, "cls": "mic"}
+
+
+def test_local_reports_a_refused_microphone_and_a_failed_recognizer(
+    client: Client, tmp_path: Path
+) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const f = mkField('', 0);
+const denied = S.localMicFor(f, {
+  win: mkWin({}), doc: { createElement: (t) => new El(t) }, where: () => ({}),
+  post: () => Promise.resolve({}),
+  microphone: () => Promise.reject(Object.assign(new Error('no'), { name: 'NotAllowedError' })),
+});
+parts(denied).mic.click(); await settle();
+const t = mkLocal(f);
+t.mic.click(); await settle();
+t.say(0.001, 20); t.say(0.05, 40); await settle();
+await t.reply('transcribe', { refuse: 'нет модели' });
+out = [parts(denied).note.textContent, t.note.textContent, t.mic.className, t.m.closed];
+""",
+    )
+    assert out == ["Нет доступа к микрофону", "Ошибка распознавания: нет модели", "mic", 1]
+
+
+class _FakeVoice(Voice):
+    def __init__(self) -> None:
+        super().__init__(Recognizer(["false"]), Polisher(Path("none"), ["false"]))
+        self.started = 0
+        self.context: list[tuple[str, str, str]] = []
+
+    def start(self) -> None:
+        self.started += 1
+
+    def transcribe(self, pcm: bytes, *, final: bool = False) -> str:
+        if len(pcm) == 2:
+            raise NotReadyError("загрузка модели: 5%")
+        return f"{len(pcm)}{' final' if final else ''}"
+
+    def polish(self, draft: str, *, before: str = "", thread: str = "") -> str:
+        self.context.append((draft, before, thread))
+        if draft == "плохо":
+            raise VoiceError("правка изменила слова")
+        return draft.upper()
+
+
+def test_page_says_which_dictation_to_use(client: Client, serve: ServerFactory) -> None:
+    for page, kind in ((client, b"browser"), (serve(voice=_FakeVoice()), b"local")):
+        _, _, data = page.request("GET", "/")
+        assert b'<meta name="voice" content="%s">' % kind in data
+    status, headers, _ = client.request("GET", "/voice-worklet.js")
+    assert status == 200
+    assert headers["Content-Type"].startswith("text/javascript")
+
+
+def test_voice_routes(serve: ServerFactory) -> None:
+    voice = _FakeVoice()
+    page = serve(voice=voice)
+    assert page.post("/api/voice/start", {}) == (200, {})
+    assert voice.started == 1
+    assert page.post("/api/voice/transcribe", None, raw=b"\0" * 640) == (200, {"text": "640"})
+    assert page.post("/api/voice/transcribe?final=1", None, raw=b"\0" * 640) == (
+        200,
+        {"text": "640 final"},
+    )
+    assert page.post("/api/voice/transcribe", None, raw=b"\0\0") == (
+        200,
+        {"pending": "загрузка модели: 5%"},
+    )
+    assert page.post("/api/voice/transcribe", None, raw=b"\0")[0] == 400
+    assert page.post("/api/voice/transcribe", None, raw=b"", content_length=10**7)[0] == 413
+    assert page.post("/api/voice/polish", {"text": "да"}) == (200, {"text": "ДА"})
+    assert page.post("/api/voice/polish", {"text": " "})[0] == 400
+    assert page.post("/api/voice/polish", {"text": "плохо"}) == (
+        502,
+        {"error": "правка изменила слова"},
+    )
+    assert page.post("/api/voice/other", {})[0] == 404
+    assert page.post("/api/voice/transcribe", None, raw=b"\0\0", csrf="wrong")[0] == 403
+
+
+def test_voice_routes_are_absent_without_the_extra(client: Client) -> None:
+    assert client.post("/api/voice/start", {})[0] == 404
+
+
+def test_polish_gets_the_thread_or_the_messages_with_the_recipient(
+    serve: ServerFactory, owner: Bus, personal: Bus
+) -> None:
+    asked = personal.send(to="owner", body="Калинина ждёт хаб", kind="text")
+    owner.send(to="personal", body="другая ветка", kind="text")
+    voice = _FakeVoice()
+    page = serve(voice=voice)
+    page.post("/api/voice/polish", {"text": "а", "before": "б", "thread": asked.thread})
+    page.post("/api/voice/polish", {"text": "а", "to": "personal"})
+    page.post("/api/voice/polish", {"text": "а", "to": "nobody"})
+    assert voice.context == [
+        ("а", "б", "personal: Калинина ждёт хаб"),
+        ("а", "", "personal: Калинина ждёт хаб\nowner: другая ветка"),
+        ("а", "", ""),
+    ]
