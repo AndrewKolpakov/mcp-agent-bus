@@ -146,6 +146,10 @@ the hub URL.
   selected thread, oldest message first, your own messages on the right. The list polls
   every 10 seconds (on a hub it syncs first) and never opens a thread by itself. On a
   narrow screen the panes stack.
+- Message text is shown as Markdown: headings, bold, italic, strikethrough, lists, quotes,
+  tables, code, and http(s) links, which open in a new tab. A single line break is kept.
+  Raw HTML is shown as text, and an image becomes a link, so a message loads nothing.
+  Thread titles and search results show the text as it was sent.
 - New message: the compose box has a drop-down of the other agents on the bus (sorted, never
   yourself). It preselects the last agent you chose for this hub and viewer (kept in the
   browser's localStorage), else the first one; `POST /api/send` takes `to`.

@@ -1,9 +1,9 @@
-"""How `agent-bus web` shows one attachment in a browser tab.
+"""How `agent-bus web` shows one attachment in a browser tab, and the Markdown of a message.
 
-An attachment is whatever another agent chose to send, so nothing in it is
-trusted. Markdown is rendered by the small renderer below, which escapes every
-character of the file at the point it is written and emits only the tags it
-builds itself; raw HTML in the file comes out as text. Images are passed on only
+An attachment or a message is whatever another agent chose to send, so nothing in
+it is trusted. Markdown is rendered by the small renderer below, which escapes every
+character of the text at the point it is written and emits only the tags it
+builds itself; raw HTML in the text comes out as text. Images are passed on only
 when their bytes start with a known image signature, other UTF-8 text is shown
 escaped in a <pre>, and everything else is offered as a download. Every pattern
 here runs in time linear in the line it reads, because the file can be 5 MB.
@@ -228,13 +228,17 @@ def _starts_block(lines: list[str], i: int) -> bool:
     )
 
 
-def render_markdown(text: str) -> str:
-    """Markdown as HTML in which every character of `text` is escaped."""
+def render_markdown(text: str, *, breaks: bool = False) -> str:
+    """Markdown as HTML in which every character of `text` is escaped.
+
+    With `breaks` a line break inside a paragraph is kept, as chats do: a message typed
+    as plain lines must not run together. Without it the lines join, as in a document.
+    """
     lines = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4).split("\n")
-    return _blocks(lines, 0, tight=False)
+    return _blocks(lines, 0, tight=False, breaks=breaks)
 
 
-def _blocks(lines: list[str], depth: int, *, tight: bool) -> str:
+def _blocks(lines: list[str], depth: int, *, tight: bool, breaks: bool) -> str:
     if depth > MAX_DEPTH:
         return f"<pre>{_esc(chr(10).join(lines))}</pre>\n"
     out: list[str] = []
@@ -246,7 +250,7 @@ def _blocks(lines: list[str], depth: int, *, tight: bool) -> str:
             i += 1
             continue
         if fence := _FENCE.match(line):
-            i = _fenced(lines, i, fence, out)
+            i = _fenced(lines, i, fence, out, breaks=breaks)
         elif heading := _ATX.match(line):
             level = len(heading.group(1))
             out.append(f"<h{level}>{_inline(_heading_text(line[heading.end() :]))}</h{level}>\n")
@@ -259,13 +263,14 @@ def _blocks(lines: list[str], depth: int, *, tight: bool) -> str:
             while i < n and (quote_mark := _QUOTE.match(lines[i])):
                 quoted.append(lines[i][quote_mark.end() :])
                 i += 1
-            out.append(f"<blockquote>\n{_blocks(quoted, depth + 1, tight=False)}</blockquote>\n")
+            inner = _blocks(quoted, depth + 1, tight=False, breaks=breaks)
+            out.append(f"<blockquote>\n{inner}</blockquote>\n")
         elif _indent(line) <= 3 and _LIST_ITEM.match(line):
-            i = _list(lines, i, depth, out)
+            i = _list(lines, i, depth, out, breaks=breaks)
         elif _table_starts(lines, i):
             i = _table(lines, i, out)
         else:
-            i = _paragraph(lines, i, out, tight=tight)
+            i = _paragraph(lines, i, out, tight=tight, breaks=breaks)
     return "".join(out)
 
 
@@ -278,12 +283,12 @@ def _heading_text(rest: str) -> str:
     return text
 
 
-def _fenced(lines: list[str], i: int, fence: re.Match[str], out: list[str]) -> int:
+def _fenced(lines: list[str], i: int, fence: re.Match[str], out: list[str], *, breaks: bool) -> int:
     marker = fence.group(1)
     info = fence.group(2).strip()
     if marker[0] == "`" and "`" in info:
         # Not a fence: a backtick info string would be ambiguous with a code span.
-        return _paragraph(lines, i, out, tight=False)
+        return _paragraph(lines, i, out, tight=False, breaks=breaks)
     language = info.split(" ", 1)[0] if info else ""
     attr = f' class="language-{language}"' if _LANGUAGE.fullmatch(language) else ""
     indent = _indent(lines[i])
@@ -306,20 +311,20 @@ def _fenced(lines: list[str], i: int, fence: re.Match[str], out: list[str]) -> i
     return i
 
 
-def _paragraph(lines: list[str], i: int, out: list[str], *, tight: bool) -> int:
+def _paragraph(lines: list[str], i: int, out: list[str], *, tight: bool, breaks: bool) -> int:
     para = [lines[i].lstrip()]
     i += 1
     while i < len(lines) and lines[i].strip():
         setext = _SETEXT.fullmatch(lines[i])
         if setext:
             level = 1 if setext.group(1)[0] == "=" else 2
-            out.append(f"<h{level}>{_inline(chr(10).join(para))}</h{level}>\n")
+            out.append(f"<h{level}>{_inline(chr(10).join(para), breaks=breaks)}</h{level}>\n")
             return i + 1
         if _starts_block(lines, i):
             break
         para.append(lines[i].lstrip())
         i += 1
-    content = _inline("\n".join(para).rstrip())
+    content = _inline("\n".join(para).rstrip(), breaks=breaks)
     out.append(content + "\n" if tight else f"<p>{content}</p>\n")
     return i
 
@@ -344,7 +349,7 @@ def _table(lines: list[str], i: int, out: list[str]) -> int:
     return i
 
 
-def _list(lines: list[str], i: int, depth: int, out: list[str]) -> int:
+def _list(lines: list[str], i: int, depth: int, out: list[str], *, breaks: bool) -> int:
     first = _LIST_ITEM.match(lines[i])
     assert first is not None
     ordered = first.group(2)[0].isdigit()
@@ -405,7 +410,9 @@ def _list(lines: list[str], i: int, depth: int, out: list[str]) -> int:
             i = j
     tag = "ol" if ordered else "ul"
     attr = f' start="{start}"' if ordered and start != 1 else ""
-    rendered = "".join(f"<li>{_blocks(b, depth + 1, tight=not loose)}</li>\n" for b in items)
+    rendered = "".join(
+        f"<li>{_blocks(b, depth + 1, tight=not loose, breaks=breaks)}</li>\n" for b in items
+    )
     out.append(f"<{tag}{attr}>\n{rendered}</{tag}>\n")
     return i
 
@@ -413,7 +420,9 @@ def _list(lines: list[str], i: int, depth: int, out: list[str]) -> int:
 _SENTINEL = "\x00"
 _TOKEN = re.compile(r"\x00(\d+)\x00")
 _BACKTICKS = re.compile(r"`+")
-_HARD_BREAK = re.compile(r"(?: {2,}|\\)\n")
+# The lookbehind starts a match only at the first space of a run, or a long run is quadratic.
+_HARD_BREAK = re.compile(r"(?:(?<! ) {2,}|\\)\n")
+_ANY_BREAK = re.compile(r"(?:(?<! ) {2,}|\\)?\n")
 _ESCAPABLE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|>~<])")
 _LINK = re.compile(r"!?\[([^\[\]\n]*)\]\(<?([^()\s<>\x00]*)>?(?:[ \t]+\"[^\"\n]*\")?\)")
 _AUTOLINK = re.compile(r"<(https?://[^\s<>\x00]+)>", re.IGNORECASE)
@@ -440,8 +449,8 @@ def _emphasis(escaped: str) -> str:
     return _STRIKE.sub(r"<del>\1</del>", escaped)
 
 
-def _inline(text: str) -> str:
-    """One run of inline Markdown as HTML.
+def _inline(text: str, *, breaks: bool = False) -> str:
+    """One run of inline Markdown as HTML; `breaks` as in `render_markdown`.
 
     Markup that must not be read as emphasis (code spans, escapes, links) is
     swapped for numbered tokens first; the rest is escaped, emphasis applied to
@@ -469,7 +478,7 @@ def _inline(text: str) -> str:
         return keep(_link(url, _esc(url))) + tail
 
     text = _code_spans(text.replace(_SENTINEL, ""), keep)
-    text = _HARD_BREAK.sub(lambda _: keep("<br>\n"), text)
+    text = (_ANY_BREAK if breaks else _HARD_BREAK).sub(lambda _: keep("<br>\n"), text)
     text = _ESCAPABLE.sub(lambda m: keep(_esc(m.group(1))), text)
     text = _AUTOLINK.sub(lambda m: keep(_link(m.group(1), _esc(m.group(1)))), text)
     text = _LINK.sub(link, text)

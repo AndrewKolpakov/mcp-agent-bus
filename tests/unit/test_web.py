@@ -1199,6 +1199,41 @@ def test_thread_view_lists_attachment_names(client: Client, personal: Bus, tmp_p
     assert view["messages"][0]["attachments"] == ["notes.txt"]
 
 
+def test_thread_view_renders_each_body_as_escaped_markdown(
+    client: Client, owner: Bus, personal: Bus
+) -> None:
+    body = (
+        "## Plan\nfirst **bold**\nsecond `x<y>`\n\n- a\n- b\n\n"
+        "<img src=x onerror=alert(1)> [evil](javascript:alert) [ok](https://a.b/?c&d)"
+    )
+    first = personal.send("owner", body)
+    owner.send("personal", "*mine*", reply_to=first.id)
+
+    theirs, mine = open_thread(client, first.thread)["messages"]
+    assert theirs["body"] == body
+    assert theirs["html"] == (
+        "<h2>Plan</h2>\n"
+        "<p>first <strong>bold</strong><br>\nsecond <code>x&lt;y&gt;</code></p>\n"
+        "<ul>\n<li>a\n</li>\n<li>b\n</li>\n</ul>\n"
+        "<p>&lt;img src=x onerror=alert(1)&gt; evil "
+        '<a href="https://a.b/?c&amp;d" rel="noopener noreferrer">ok</a></p>\n'
+    )
+    assert mine["html"] == "<p><em>mine</em></p>\n"
+
+
+def test_app_js_shows_the_rendered_body_and_opens_its_links_in_a_new_tab(client: Client) -> None:
+    _, _, js = client.request("GET", "/app.js")
+    text = js.decode()
+    body_of = _js_function(text, "bodyOf")
+    assert "new DOMParser().parseFromString(m.html, 'text/html')" in body_of
+    assert "a.target = '_blank'" in body_of
+    message = _js_function(text, "message")
+    assert "bodyOf(m)" in message
+    assert "m.body" not in message
+    # only a message the server rendered is ever parsed as HTML
+    assert text.count("DOMParser") == 1
+
+
 def test_opening_a_thread_acks_only_that_threads_unread_to_me(
     client: Client, owner: Bus, personal: Bus
 ) -> None:
