@@ -91,6 +91,9 @@ AGENT_BUS_SESSION=1 CLAUDE_CONFIG_DIR=~/.claude-personal-a.k claude --model sonn
 grep -E ' start | owns_channel=| delivery starts| stop ' ~/.agent-bus/server.log | tail -12
 ```
 
+При 10 МБ файл становится `server.log.1`, а прежний `server.log.1` удаляется:
+строки старой сессии ищите и там. Успешные запросы к хабу не записываются.
+
 - **`env_keys` содержит `AGENT_BUS_SESSION`.** Значит, блок `env` сервера в
   манифесте дополняет окружение оболочки, а не заменяет его. Если ключа нет,
   строка `start` покажет `on_bus=False`, и сессия не на шине. Попробуйте

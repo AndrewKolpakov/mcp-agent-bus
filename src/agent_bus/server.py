@@ -82,6 +82,7 @@ from agent_bus.bus import (
     parse_since,
 )
 from agent_bus.config import SESSION_OPT_IN, Config
+from agent_bus.logfile import DropSuccessfulRequests, SharedLogHandler
 from agent_bus.models import (
     KINDS,
     MAX_ATTACHMENT_BYTES,
@@ -927,14 +928,12 @@ def configure_logging(cfg: Config) -> None:
     root.addHandler(stderr)
     try:
         Store(cfg.bus_dir).ensure()
-        path = cfg.bus_dir / "server.log"
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        os.close(fd)
-        handler = logging.FileHandler(path, encoding="utf-8")
+        handler = SharedLogHandler(cfg.bus_dir / "server.log")
         handler.setFormatter(
             logging.Formatter("%(asctime)s pid=%(process)d %(levelname)s %(name)s %(message)s")
         )
         handler.addFilter(_DropDiscoverProbe())
+        handler.addFilter(DropSuccessfulRequests())
         root.addHandler(handler)
     except OSError:
         log.warning("cannot open server.log under %s", cfg.bus_dir)
