@@ -132,6 +132,9 @@ A local web page for a human who acts as a bus agent, with no AI involved:
 apply as for every command). It prints `http://127.0.0.1:<port>/`; open it in a
 browser. The server listens on 127.0.0.1 only.
 
+Several servers can run on one machine, one per agent, each on its own port
+(`agent-bus --as other web --port 8766`); a port in use fails with "Address already in use".
+
 To reach other agents it must run against the hub:
 `AGENT_BUS_HUB=<hub url> agent-bus --as owner web` (or set the plugin's `hub_url`).
 Without it the page runs on the LOCAL bus: it shows a red "LOCAL bus" banner, the start
@@ -170,8 +173,16 @@ own recognizer (audio goes to Google, one language at a time). With it, recognit
 local and the text is corrected by Claude Code:
 
 ```bash
+# in the repository
 uv run --extra voice agent-bus --as owner web
+# anywhere else; the quotes keep the shell from expanding the brackets
+uvx --from 'agent-bus[voice] @ git+https://github.com/AndrewKolpakov/mcp-agent-bus' \
+    agent-bus --as owner web
 ```
+
+In the repository a plain `uv sync` removes the extra's packages again, also from under a
+running server: use `uv sync --extra voice`. `uvx` has its own environment, but may go on
+using a cached version: `uvx --refresh-package agent-bus --from …` updates it.
 
 - [GigaAM-v4](https://github.com/salute-developers/GigaAM) (Russian and English) recognizes
   on this machine; the audio never leaves it. The first use downloads the model (486 MB) and
@@ -183,8 +194,10 @@ uv run --extra voice agent-bus --as owner web
   against its limits. It gets the draft, the text before it, the glossary and the last 12
   messages of the thread, or with the chosen recipient for a new message.
 - A correction that lost or added words is refused and the draft stays; so it does when
-  `claude` is missing or fails, and the page says why. A word replaced by a different one,
-  or a glossary name by another name, is put back; the rest of the correction is kept.
+  `claude` is missing or fails, and the page says why. Before refusing, the phrase is sent
+  once more without its context, in case that got into the answer. A word replaced by a
+  different one, or a glossary name by another name, is put back; the rest of the correction
+  is kept.
 - `glossary.txt` in the bus directory (`~/.agent-bus` by default) lists your names and terms,
   one per line: the spelling, then optionally `:` and how it may sound or a note. Put
   surnames in the nominative; a change applies from the next phrase. A Latin spelling
@@ -206,7 +219,9 @@ uv run --extra voice agent-bus --as owner web
   reason. `AGENT_BUS_VOICE_LOG_AUDIO=1` beside it also keeps the sound of each phrase as a
   WAV file in `<file name>-audio/` next to the log (about 2 MB a minute). Both are off by
   default, hold everything you dictate and are never cleaned up: delete them when done.
-- Both processes start with the first 🎤 and stop after 10 minutes without dictation.
+- Both processes start with the first 🎤 and stop after 10 minutes without dictation. The
+  model takes about 1.2 GB of memory, in each server that dictates. Servers share the
+  glossary, but do not know of each other's recording: use 🎤 on one page at a time.
 
 ## Разработка
 
