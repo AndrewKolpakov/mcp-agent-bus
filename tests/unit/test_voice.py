@@ -28,6 +28,7 @@ from agent_bus.voice import (
     protected,
     reconcile,
     respell,
+    without_echo,
 )
 from agent_bus.voice_worker import download
 
@@ -58,6 +59,8 @@ for line in sys.stdin:
         say(type="system"); say(type="result", result=""); continue
     draft = text.split("<draft>")[1].split("</draft>")[0]
     if draft == "умри": sys.exit(1)
+    if draft == "эхо" and "<before>" in text:
+        say(type="result", result="Что было раньше эхо было"); continue
     if draft == "ошибка": say(type="result", is_error=True, result="limit reached"); continue
     say(type="assistant")
     say(type="result", result=draft.replace("пайтест", "pytest").replace("лишнее ", "")
@@ -257,6 +260,30 @@ def test_a_swapped_name_is_put_back_and_the_rest_is_kept(
     draft: str, text: str, want: str | None
 ) -> None:
     assert reconcile(draft, text, protected(NAMES)) == want
+
+
+@pytest.mark.parametrize(
+    ("text", "before", "want"),
+    [
+        ("Проверь-ка алерты на PROD сейчас", "Проверь-ка алерты на", "PROD сейчас"),
+        ("Второе. И третье.", "Первое. Второе.", "И третье."),
+        ("И третье.", "Первое. Второе.", "И третье."),
+        ("Второе.", "Первое. Второе.", "Второе."),
+        ("И третье.", "", "И третье."),
+    ],
+)
+def test_the_text_before_a_phrase_is_cut_from_its_correction(
+    text: str, before: str, want: str
+) -> None:
+    assert without_echo(text, before) == want
+
+
+def test_polisher_asks_again_without_context_when_it_got_into_the_answer(
+    polisher: Polisher, tmp_path: Path
+) -> None:
+    assert polisher.polish("эхо", before="Что было раньше", thread="а: б") == "эхо"
+    asked = [x for x in (tmp_path / "log").read_text().splitlines() if "<draft>" in x]
+    assert [json.loads(x)[0] for x in asked][1:] == ["<draft>эхо</draft>"]
 
 
 def test_polisher_puts_back_a_swapped_glossary_word(polisher: Polisher) -> None:

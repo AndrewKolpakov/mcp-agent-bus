@@ -1167,7 +1167,7 @@ APP_JS = """\
     // Fewer loud frames than SPEECH are a click; the recognizer hears a word in one, and
     // in the first sounds of a phrase too, hence no draft before DRAFT of them.
     const LEAD = 30, HOLD = 50, LONGEST = 1000, LATE = 250, SPEECH = 6, DRAFT = 15;
-    let frames = [], levels = [], quiet = 0, loud = 0;
+    let frames = [], levels = [], quiet = 0, loud = 0, pushed = 0;
     // The room's noise: the quietest 0.1 s of the last 3 s. Chrome raises a quiet
     // microphone, so the same room can be several times louder than on a recording.
     let recent = [], hush = [];
@@ -1179,6 +1179,8 @@ APP_JS = """\
     };
     const take = (count) => {
       const phrase = frames.slice(0, count);
+      // Its place in the sound: how long the pause before it was.
+      phrase.from = pushed - frames.length;
       frames = frames.slice(count);
       levels = levels.slice(count);
       quiet = 0;
@@ -1196,6 +1198,7 @@ APP_JS = """\
         const floor = Math.min(0.015, ...hush);
         const speech = level > Math.max(floor * 2.2, 0.0015);
         frames.push(frame);
+        pushed++;
         levels.push(level);
         quiet = speech ? 0 : quiet + 1;
         if (speech) loud++;
@@ -1220,6 +1223,20 @@ APP_JS = """\
       current: () => (loud >= DRAFT && voiced(DRAFT) ? frames.slice() : null),
       rest: () => (loud >= SPEECH && voiced(SPEECH) ? take(frames.length) : null),
     };
+  };
+  // A pause to think cuts a sentence in two. A phrase that follows within VOICE_JOIN
+  // frames of the one before it (about 2.5 s of quiet, with the quiet inside both) is
+  // recognized again together with it, unless that is over 20 s of sound.
+  const VOICE_JOIN = 45, VOICE_LONGEST = 1000;
+  const voiceJoined = (one, two) => {
+    if (two.from - (one.from + one.span) > VOICE_JOIN) return null;
+    if (one.frames.length + two.frames.length > VOICE_LONGEST) return null;
+    return one.frames.concat(two.frames);
+  };
+  // Recognized together, a short "да" may vanish: then the pieces stay as they were.
+  const voiceWhole = (joined, one, two) => {
+    const words = (text) => (text.match(/[\\p{L}\\p{N}]+/gu) || []).length;
+    return words(joined) >= words(one) + words(two);
   };
   const voicePcm = (frames) => {
     const size = frames.reduce((n, f) => n + f.length, 0);
@@ -1278,6 +1295,8 @@ APP_JS = """\
         write(from, to, full);
       },
       before: (span) => last.slice(0, span.from),
+      // Whether both are as dictated, with nothing typed between them.
+      adjacent: (one, two) => !one.touched && !two.touched && one.to === two.from,
       // The user's own edit: shift what is after it, let go of what it touches.
       edited: () => {
         const now = field.value;
@@ -1354,6 +1373,8 @@ APP_JS = """\
       const where = deps.where();
       const queue = [];
       let span = text.add();
+      // The last complete phrase, which the next one may continue.
+      let latest = null;
       let busy = false, closeMic = null, polishing = 0, problem = '';
       const s = { field: field, dead: false, stopped: false };
       const show = () => {
@@ -1409,13 +1430,17 @@ APP_JS = """\
       };
       const polish = async (part, draft) => {
         polishing++;
+        const turn = part.turn = (part.turn || 0) + 1;
         try {
           const got = await deps.post('/api/voice/polish',
             Object.assign({ text: draft, before: text.before(part) }, where));
-          if (!s.dead) text.put(part, got.text);
-          problem = '';
+          // The phrase may have been continued meanwhile: then this is about the old one.
+          if (part.turn === turn) {
+            if (!s.dead) text.put(part, got.text);
+            problem = '';
+          }
         } catch (e) {
-          problem = 'Оставлен черновик: ' + e.message;
+          if (part.turn === turn) problem = 'Оставлен черновик: ' + e.message;
         }
         polishing--;
         if (!s.dead) { show(); finish(); }
@@ -1426,10 +1451,28 @@ APP_JS = """\
         const frames = done ? done.frames : s.stopped ? null : splitter.current();
         if (!frames) { finish(); return; }
         busy = true;
-        const part = done ? done.span : span;
+        let part = done ? done.part : span;
         try {
-          const draft = await recognize(frames, !!done);
+          let draft = await recognize(frames, !!done);
           if (s.dead) return;
+          const one = latest;
+          const both = done && draft && one && text.adjacent(one.part, part)
+            ? voiceJoined(one, done) : null;
+          if (both) {
+            const joined = await recognize(both, true);
+            if (s.dead) return;
+            if (text.adjacent(one.part, part) && voiceWhole(joined, one.draft, draft)) {
+              text.put(part, '');
+              part = one.part;
+              // A correction of the first piece alone is late now.
+              part.turn = (part.turn || 0) + 1;
+              draft = joined;
+              done.span += done.from - one.from;
+              done.from = one.from;
+              done.frames = both;
+            }
+          }
+          if (done && draft) latest = Object.assign(done, { part, draft });
           text.put(part, draft);
           show();
           if (done && draft && !part.touched) polish(part, draft);
@@ -1443,7 +1486,7 @@ APP_JS = """\
         if (queue.length || s.stopped) pump();
       };
       const complete = (frames) => {
-        queue.push({ frames, span });
+        queue.push({ frames, from: frames.from, span: frames.length, part: span });
         span = text.add();
         pump();
       };

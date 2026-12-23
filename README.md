@@ -196,6 +196,9 @@ uv run --extra voice agent-bus --as owner web
   worktree: ворктри
   Левченко: фамилия не склоняется
   ```
+- A pause of 1 s ends a phrase. Go on within about 2.5 s and both pieces are recognized
+  again as one, so a pause to think does not break a sentence; when that would lose words,
+  the pieces stay separate.
 - Your own edits are kept: a phrase you have touched is not replaced any more. Sending
   while you speak sends the text as shown.
 - To see what was recognized and why a correction was refused, start the server with

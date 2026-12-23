@@ -3308,6 +3308,86 @@ out = { seen, end: f.value, to: first.body.to, note: t.note.textContent };
     assert out["note"] == "Оставлен черновик: правка изменила слова"
 
 
+_TWO_PIECES = r"""
+// Two pieces with `quiet` frames between them; `joined` is what both together sound like.
+const two = async (quiet, joined, edit) => {
+  const f = mkField('', 0);
+  const t = mkLocal(f);
+  t.mic.click(); await settle();
+  t.say(0.001, 40); t.say(0.05, 20); t.say(0.001, 50); await settle();
+  await t.recognized('Алерты на');
+  if (edit) { f.value = edit(f.value); fire(f, 'input'); }
+  t.say(0.001, quiet - 50); t.say(0.05, 20); await settle();
+  t.mic.click(); await settle();
+  await t.reply('transcribe', 'Продакшене.');
+  const more = t.calls.find((x) => x.open && x.path.includes('transcribe'));
+  if (more) await t.reply('transcribe', joined);
+  const drafts = f.value;
+  await t.reply('polish', 'Поздняя правка');
+  const late = f.value;
+  const body = (await t.reply('polish', 'Правка.')).body;
+  return { frames: more ? more.body.byteLength / 640 : 0, drafts, late, end: f.value, body,
+    note: t.note.textContent };
+};
+"""
+
+
+def test_local_joins_a_sentence_cut_by_a_pause(client: Client, tmp_path: Path) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        _TWO_PIECES
+        + r"""
+out = {
+  joined: await two(80, 'Алерты на продакшене.'),
+  lost: await two(80, 'Продакшене.'),
+  far: await two(200, 'Алерты на продакшене.'),
+  typed: await two(80, 'Алерты на продакшене.', (v) => v + ' все'),
+};
+""",
+    )
+    joined = out["joined"]
+    assert joined["drafts"] == joined["late"] == "Алерты на продакшене."
+    assert joined["end"] == "Правка."
+    assert joined["body"] == {"text": "Алерты на продакшене.", "before": "", "thread": "T"}
+    assert joined["note"] == ""
+    assert joined["frames"] == 30 + 20 + 50 + 30 + 20
+    for case in ("lost", "far"):
+        assert out[case]["drafts"] == "Алерты на Продакшене."
+        assert out[case]["end"] == "Поздняя правка Правка."
+    assert out["far"]["frames"] == out["typed"]["frames"] == 0
+    assert "все" in out["typed"]["end"]
+
+
+def test_local_joins_three_pieces(client: Client, tmp_path: Path) -> None:
+    out = _local_run(
+        client,
+        tmp_path,
+        r"""
+const f = mkField('Итак: ', 6);
+const t = mkLocal(f);
+t.mic.click(); await settle();
+const sizes = [];
+t.say(0.001, 40);
+for (const [one, all] of [['Раз', ''], ['Два', 'Раз два'], ['Три', 'Раз два три']]) {
+  t.say(0.05, 20); t.say(0.001, 50); await settle();
+  // A draft may be under way before the finished phrase.
+  while (!(await t.reply('transcribe', one)).path.endsWith('final=1')) { /* next */ }
+  if (all) sizes.push((await t.reply('transcribe', all)).body.byteLength / 640);
+  t.say(0.001, 10);
+}
+t.mic.click(); await settle();
+const drafts = f.value;
+for (const text of ['а', 'б', 'Раз, два, три.']) await t.reply('polish', text);
+out = { drafts, end: f.value, sizes, note: t.note.textContent };
+""",
+    )
+    assert out["drafts"] == "Итак: Раз два три"
+    assert out["end"] == "Итак: Раз, два, три."
+    assert out["sizes"] == [100 + 80, 100 + 80 + 80]
+    assert out["note"] == ""
+
+
 def test_local_never_overwrites_what_the_user_typed(client: Client, tmp_path: Path) -> None:
     out = _local_run(
         client,

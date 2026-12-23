@@ -173,6 +173,16 @@ def reconcile(draft: str, text: str, known: frozenset[str] = frozenset()) -> str
     return out + text[done:]
 
 
+def without_echo(text: str, before: str) -> str:
+    """`text` without the end of `before` that the model repeated ahead of the phrase."""
+    words, said = list(_WORD.finditer(text)), [_sound(w) for w in _WORD.findall(before)]
+    sounds = [_sound(m.group()) for m in words]
+    for count in range(min(len(said), len(words) - 1), 0, -1):
+        if sounds[:count] == said[-count:]:
+            return text[words[count].start() :]
+    return text
+
+
 def faithful(draft: str, text: str) -> bool:
     """Whether `text` is `draft` with words respelled, none lost, added or replaced."""
     return reconcile(draft, text) == text
@@ -534,24 +544,31 @@ class Polisher:
         parts = [f"<thread>\n{thread}\n</thread>"] if thread else []
         parts += [f"<before>{before}</before>"] if before else []
         started = time.monotonic()
-        text, answer, refused = None, "", ""
+        text, answer, again, refused = None, "", None, ""
         try:
             answer = self._ask("\n".join([*parts, f"<draft>{draft}</draft>"]))
-            text = reconcile(draft, answer, protected(self._read_glossary()))
+            known = protected(self._read_glossary())
+            text = reconcile(draft, answer, known)
+            if text is None and before:
+                text = reconcile(draft, without_echo(answer, before), known)
+            if text is None and parts:
+                # What surrounds the phrase got into the answer: ask about it alone.
+                again = self._ask(f"<draft>{draft}</draft>")
+                text = reconcile(draft, again, known)
             if text is None:
                 raise VoiceError("правка изменила слова")
         except VoiceError as exc:
             refused = str(exc)
             raise
         finally:
-            self._record(draft, answer, text, refused, round(time.monotonic() - started, 2))
+            row = {"draft": draft, "answer": answer, "text": text, "refused": refused or None}
+            if again is not None:
+                row["again"] = again
+            self._record(row, round(time.monotonic() - started, 2))
         return text
 
-    def _record(
-        self, draft: str, answer: str, text: str | None, refused: str, seconds: float
-    ) -> None:
+    def _record(self, row: dict[str, str | None], seconds: float) -> None:
         if self._log is not None:
-            row = {"draft": draft, "answer": answer, "text": text, "refused": refused or None}
             self._log.write(**row, seconds=seconds)
 
     def stop(self) -> None:
