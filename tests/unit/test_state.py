@@ -10,7 +10,8 @@ from agent_bus.models import (
     MessageEvent,
     now,
 )
-from agent_bus.state import BusState
+from agent_bus.state import BusState, Marks
+from agent_bus.store import Store
 
 
 def _m(msg_id: str, sender: str, to: str) -> MessageEvent:
@@ -68,3 +69,19 @@ def test_duplicate_message_ids_keep_the_first() -> None:
     dup = MessageEvent(id="A", sender="carol", to="bob", body="dup", thread="A")
     state = BusState.from_events([first, dup])
     assert state.messages["A"].sender == "alice"
+
+
+def test_marks_follow_the_log_and_agree_with_a_replay(store: Store) -> None:
+    marks = Marks()
+    store.append(_m("m1", "alice", "bob"))
+    store.append(DeliveredEvent(id="m1", to="bob", session="s"))
+    marks.extend(store.read_from(marks.offset))
+    assert (marks.delivered, marks.acked) == ({"m1"}, set())
+    assert marks.offset == store.size()
+
+    store.append(AckEvent(id="m1", by="bob"))
+    store.append(_m("m2", "alice", "bob"))
+    marks.extend(store.read_from(marks.offset))
+    replayed = BusState.from_events(store.read_all().events)
+    assert (marks.delivered, marks.acked) == (replayed.delivered, replayed.acked)
+    assert marks.acked == {"m1"}
