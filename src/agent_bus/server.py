@@ -93,7 +93,7 @@ from agent_bus.models import (
 )
 from agent_bus.names import CHANNEL_SOURCE, PLUGIN_NAME
 from agent_bus.registry import HEARTBEAT_SECONDS, Registry
-from agent_bus.state import BusState
+from agent_bus.state import BusState, Marks
 from agent_bus.store import Store
 from agent_bus.transcript import Transcript
 
@@ -457,6 +457,7 @@ class BusServer:
         self.link = backend.link
         # Liveness looks only at events written after this server started.
         self._liveness_offset = self.store.size()
+        self._marks = Marks()
         self.session = new_id()
         self.bus = (
             Bus(
@@ -621,10 +622,40 @@ class BusServer:
         arguments = dict(arguments)
         wait = min(float(arguments.pop("wait_seconds", 0) or 0), MAX_INBOX_WAIT_SECONDS)
         if name == "inbox" and self.bus is not None and wait > 0:
-            deadline = time.monotonic() + wait
-            while not self.bus.inbox() and time.monotonic() < deadline:
-                await anyio.sleep(POLL_SECONDS)
+            await self.wait_for_unread(time.monotonic() + wait)
         return self.call_tool(name, arguments)
+
+    async def wait_for_unread(self, deadline: float) -> None:
+        """Return once a message to us is unread, or at the monotonic `deadline`.
+
+        The log is replayed once; each poll after that reads only its new
+        lines, or a wait on a log of 50 MB would take most of a CPU core.
+        """
+        assert self.bus is not None
+        waiting, offset = self.replay(BusState.unread)
+        while not waiting and time.monotonic() < deadline:
+            await anyio.sleep(POLL_SECONDS)
+            result = self.store.read_from(offset)
+            offset = result.offset
+            if any(isinstance(e, MessageEvent) and e.to == self.bus.me for e in result.events):
+                waiting = self.bus.inbox()
+
+    def replay(
+        self, select: Callable[[BusState, str], list[MessageEvent]]
+    ) -> tuple[list[MessageEvent], int]:
+        """Our messages `select` picks from the whole log, and the offset where that log ended.
+
+        Only the picked messages outlive the call: a loop that kept the
+        replayed log itself would hold hundreds of MB for the whole session.
+        """
+        assert self.bus is not None
+        snapshot = self.store.read_all()
+        return select(BusState.from_events(snapshot.events), self.bus.me), snapshot.offset
+
+    def marks(self) -> Marks:
+        """The delivery and ack marks on the bus, up to date."""
+        self._marks.extend(self.store.read_from(self._marks.offset))
+        return self._marks
 
     async def push(
         self,
@@ -725,10 +756,10 @@ class BusServer:
         awaiting = set(self.pending) | self.late
         if awaiting:
             # An ack is proof of receipt too, whatever the transcript shows.
-            seen |= awaiting & BusState.from_events(self.store.read_all().events).acked
+            seen |= awaiting & self.marks().acked
         settled = seen & awaiting
         if settled:
-            delivered = BusState.from_events(self.store.read_all().events).delivered
+            delivered = self.marks().delivered
             for msg_id in sorted(settled):
                 self.pending.pop(msg_id, None)
                 self.late.discard(msg_id)
@@ -846,11 +877,10 @@ class BusServer:
             while not self.holding():
                 await anyio.sleep(POLL_SECONDS)
             taken = self.taken
-            snapshot = self.store.read_all()
-            offset = snapshot.offset
+            missed, offset = self.replay(BusState.undelivered)
             # `received` too: the mirror shows a mark only after the next sync.
             mine = self.pending.keys() | self.late | self.received
-            for message in BusState.from_events(snapshot.events).undelivered(me):
+            for message in missed:
                 if message.id not in mine:
                     await self.push(write, message, redelivery=True)
             while self.holding() and self.taken == taken:

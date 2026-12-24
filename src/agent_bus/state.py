@@ -13,6 +13,30 @@ from datetime import datetime
 
 from agent_bus.models import AckEvent, DeliveredEvent, Event, HumanTurnEvent, MessageEvent
 from agent_bus.status import BusFacts, OpenTask
+from agent_bus.store import ReadResult
+
+
+@dataclass
+class Marks:
+    """Which messages are delivered and acked, followed from the log's new lines.
+
+    Holds ids only, so a long-lived process can ask often without replaying
+    the whole log or keeping its messages in memory.
+    """
+
+    delivered: set[str] = field(default_factory=set)
+    acked: set[str] = field(default_factory=set)
+    offset: int = 0
+    """Where the next read starts; the first one covers the whole log."""
+
+    def extend(self, result: ReadResult) -> None:
+        """Take in what `read_from(self.offset)` returned."""
+        for event in result.events:
+            if isinstance(event, DeliveredEvent):
+                self.delivered.add(event.id)
+            elif isinstance(event, AckEvent):
+                self.acked.add(event.id)
+        self.offset = result.offset
 
 
 @dataclass
